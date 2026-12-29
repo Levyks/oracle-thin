@@ -229,6 +229,11 @@ async fn types_in_types() {
             }
 
             // As parts of a query, and without a table.
+            let numbers = connection.object_type("sys.odcinumberlist").await.unwrap();
+            let sql = format!("SELECT id FROM {table} WHERE id IN (SELECT column_value FROM TABLE(:1)) ORDER BY id");
+            let ids = numbers.list([3_i64, 1, 77]).unwrap();
+            let found = connection.query_as::<(i64,)>(&sql, (ids,)).await.unwrap();
+            assert_eq!(found, [(1,), (3,)]);
             let sql = "SELECT COUNT(*) FROM TABLE(:1) WHERE column_value LIKE '%5'";
             let list = person.attribute_type("phones").unwrap().list(&many).unwrap();
             let count = connection.query_one(sql, (list,)).await.unwrap();

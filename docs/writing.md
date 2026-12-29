@@ -65,6 +65,30 @@ They save everything the transaction did, not only this statement. If it fails, 
 
 Don't use them if you [cancel calls](connections.md#time-limits-and-cancelling): a server that waits for a lock doesn't notice that nobody waits any more, and would still save the change later.
 
+## Several statements in one trip
+
+If you know several statements beforehand, a pipeline sends them together. Over a network where a trip takes a millisecond, ten of them need about one instead of ten:
+
+```rust,no_run
+# use oracle_thin::{Connection, Result};
+# async fn run(connection: Connection) -> Result<()> {
+let mut pipeline = connection.pipeline();
+pipeline
+    .add("UPDATE meters SET reading = :1 WHERE id = :2", (12.5, 7))
+    .add("INSERT INTO readings (meter, reading) VALUES (:1, :2)", (7, 12.5))
+    .add("SELECT COUNT(*) FROM readings WHERE meter = :1", (7,));
+let results = pipeline.run_and_commit().await?;
+println!("{} readings", results[2].rows[0].get::<i64>(0)?);
+# Ok(())
+# }
+```
+
+They run one after the other, and there is a result for each. Queries work too, and `add_batch` takes a list. If one fails, the ones after it don't run and nothing is committed. The error says which one it was, in `at`, and has the results of the ones before it.
+
+Servers do this since Oracle 23. For an older one, the driver sends them one by one, and everything else is the same.
+
+If you drop its future before the end, the connection can't be used any more.
+
 ## What was written
 
 `RETURNING … INTO` fills parameters, which are marked with `Value::out`:

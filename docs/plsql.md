@@ -40,6 +40,8 @@ Outputs count in the order they have in the block, without the ones that are onl
 
 For a NULL that is `IN OUT`, say of what type: `Value::in_out(Value::NullOf(OracleType::Date))`.
 
+Records and collections work too. [Objects and collections](objects.md#in-plsql) shows how.
+
 ## Cursors
 
 A procedure that opens a `SYS_REFCURSOR` gives you rows to read:

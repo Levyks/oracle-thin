@@ -57,6 +57,18 @@ let (id, name) = row.read::<(i64, String)>()?;
 
 A column is meant by its place, from 0, or by its name in any case. NULL needs an `Option`, and is an error otherwise. [Values](values.md) lists which types fit.
 
+A `&str` or `&[u8]` borrows from the row, which saves copying the text:
+
+```rust,no_run
+# use oracle_thin::{Row, Result};
+# fn read(row: Row) -> Result<()> {
+let name: &str = row.get("name")?;
+# Ok(())
+# }
+```
+
+The rows that arrived together share their memory, until the last of them is dropped. So if you keep a few rows out of many, keep their values instead.
+
 ## Your own types
 
 Say once how a row becomes one, and `query_as` does the rest:
@@ -99,7 +111,9 @@ while let Some(row) = rows.next().await? {
 
 You can run other statements on the same connection in between, and stop whenever you like.
 
-The first 128 rows come with the answer to the query, so most queries need one trip to the server. After that, each trip brings more rows than the one before, up to about a megabyte. If you know that you need more or fewer at first, set [`Config::first_rows`](connections.md#settings).
+The first 128 rows come with the answer to the query, so most queries need one trip to the server. After that, each trip brings more rows than the one before, up to about a megabyte. From the second trip on, the next rows are on their way while you use the ones that are here.
+
+If your program read all rows of a query, the connection remembers how many there were. The next time, all of them come with the first answer. To decide that yourself, set [`Config::first_rows`](connections.md#settings).
 
 ## The same statement again
 

@@ -109,5 +109,7 @@ mod guides {
         "docs/connections.md" Connections
         "docs/errors.md" Errors
         "docs/old-servers.md" OldServers
+        "docs/objects.md" Objects
+        "docs/arrow.md" Arrow
     }
 }

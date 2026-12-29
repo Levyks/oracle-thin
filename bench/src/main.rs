@@ -359,7 +359,8 @@ async fn main() -> Result<(), Failure> {
     for (name, work, times) in [
         ("connect", Work::Connect, 5),
         ("1 row by key", Work::Read(ONE, 5), 200),
-        ("10 rows by key, one query each", Work::Several(10), 50),
+        // Few enough for `oracle-rs` to stay below its limit.
+        ("10 rows by key, one query each", Work::Several(10), 20),
         ("100 rows", Work::Read(MANY, 100), 100),
         ("100 rows of numbers", Work::Read(NUMBERS, 100), 100),
         ("100000 rows", Work::Read(MANY, 100_000), 2),

@@ -4,15 +4,13 @@
 
 ## Not there
 
-- Wallets, Kerberos, and logging in with a token.
+- Wallets, Kerberos, and logging in with a token, which many databases in Oracle's cloud need.
 - Oracle's own network encryption. If a server insists on it, connecting fails with ORA-12660. TLS works.
 - `tnsnames.ora`, and descriptors with several addresses. A server that sends the connection to another one works.
-- Object types and collections, `VECTOR`, `BFILE`, `UROWID`, and cursors inside a query.
-- `INTERVAL YEAR TO MONTH` is read as text, such as `+01-02`.
+- Cursors inside a query, `REF`, `ANYDATA`, and collections with texts as keys.
 - Scrollable cursors.
 - Batches that go on after an error.
-- Reading or writing a part of a LOB.
-- Changing a password while logging in, and proxy users.
+- Transactions over several databases.
 - Notifications about changes, and queues.
 
 ## What older servers can't do
@@ -21,9 +19,9 @@
 
 | Since | |
 | --- | --- |
-| 12.1 | `BOOLEAN` as a parameter of a block, `FETCH FIRST`, identity columns, `IS JSON` |
+| 12.1 | `BOOLEAN` as a parameter of a block, types of packages, `FETCH FIRST`, identity columns, `IS JSON` |
 | 21 | the type `JSON`. Before, it is a text |
-| 23 | `BOOLEAN` in SQL and in tables |
+| 23 | `BOOLEAN` in SQL and in tables, `VECTOR`, and several statements in one trip |
 
 In SQL, a text can have 4000 bytes, or 32,767 if the server is set up for it, which 11g can't be. A longer one works for a `CLOB` or `LONG` column of an `INSERT` or `UPDATE`, and as a `Lob` everywhere.
 

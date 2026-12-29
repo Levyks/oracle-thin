@@ -12,6 +12,8 @@ Write characters that mean something in a URL like `%40` for `@`. These can foll
 | `sid=ORCL` | the older name of a database, in place of the service, as in `oracle://user:password@host/?sid=ORCL` |
 | `tls=true` | encrypts, and trusts the public authorities |
 | `tls_certificates=ca.pem` | encrypts, and trusts the ones in this file |
+| `privilege=sysdba` | logs in as an administrator, which `SYS` has to |
+| `shared=web` | uses the [server's own pool](#the-servers-own-pool) |
 
 If you have an entry of `tnsnames.ora`, its `HOST`, `PORT` and `SERVICE_NAME` are what goes in here.
 
@@ -38,10 +40,16 @@ let connection = Connection::connect_with(config).await?;
 | --- | --- |
 | `session` | does an `ALTER SESSION` while logging in, without a trip of its own |
 | `inline_lobs` | `CLOB` and `BLOB` come with their rows |
-| `first_rows` | how many rows come with the answer to a query. 128 unless set |
+| `first_rows` | how many rows come with the answer to a query. 128 unless set, or as many as it had the last time |
 | `statement_cache_size` | how many statements stay open. 20 unless set |
 | `connect_timeout` | how long connecting may take. 10 seconds unless set |
 | `sdu` | the largest packet to ask for |
+| `privilege` | `Privilege::SysDba` and other rights of administrators |
+| `act_for` | makes it a session of another user, who has to allow that with `GRANT CONNECT THROUGH` |
+| `new_password` | sets another password while logging in, also when the old one has expired |
+| `shared` | uses the [server's own pool](#the-servers-own-pool) |
+
+With `inline_lobs`, a `CLOB` or `BLOB` with nothing in it is NULL, as an empty text always is in Oracle.
 
 ## Pools
 
@@ -64,6 +72,12 @@ connection.execute_and_commit("DELETE FROM meters WHERE id = :1", (7,)).await?;
 A connection goes back when it is dropped. Before anybody else gets it, changes that weren't committed are undone, and a call that was cancelled is stopped. If that doesn't work within two seconds, a new connection takes its place.
 
 An `ALTER SESSION` that you run on one stays. Use `Config::session` for settings that all of them should have.
+
+### The server's own pool
+
+Each connection has a process on the server. If many programs have few connections each, they can share processes, which Oracle calls DRCP. An administrator turns it on with `EXECUTE DBMS_CONNECTION_POOL.START_POOL()`, and you connect with `Config::shared("web")`.
+
+The text is a class. Connections with the same one may get a session that another of them used before. A connection gives its process back when it goes to its `Pool`, or when you call `release`.
 
 ## Several calls at once
 
@@ -88,6 +102,22 @@ if tokio::time::timeout(Duration::from_secs(5), slow).await.is_err() {
 ```
 
 `recover` doesn't return while the server waits for a lock, as it doesn't listen then, so give that a limit too. `abort` closes the connection instead, and the server undoes its transaction.
+
+## Who is doing this?
+
+`tag` tells whoever looks after the database what a connection is doing. It shows in `v$session` and in their reports, and takes no trip:
+
+```rust,no_run
+# use oracle_thin::{Connection, Result, Tags};
+# async fn run(connection: Connection) -> Result<()> {
+connection.tag(Tags::default().module("billing").action("send invoices")).await?;
+# Ok(())
+# }
+```
+
+`session` has what the server said when you connected: the number of the session, the names of the service and the database, and a warning if the password will expire soon.
+
+`change_password` sets another password for the user who is logged in.
 
 ## Is it still there?
 

@@ -2,15 +2,18 @@
 
 | In Rust | Sent as | Reads |
 | --- | --- | --- |
-| `i32`, `i64`, `u32`, `u64` and smaller | `NUMBER` | a `NUMBER` that is whole and fits. Also `i128` |
+| `i64`, `u64`, `usize` and smaller | `NUMBER` | a `NUMBER` that is whole and fits. Also `i128` |
 | `f64`, `f32` | `BINARY_DOUBLE` | `BINARY_DOUBLE`, `BINARY_FLOAT` or `NUMBER`, only as `f64` |
 | `Number` | `NUMBER` | `NUMBER` |
 | `bool` | `BOOLEAN`: since Oracle 23, or 12.1 in blocks | `BOOLEAN`, or a `NUMBER` that is 0 or 1 |
-| `&str`, `String`, `char` | `VARCHAR2` | text of any kind, `ROWID` and `JSON`, as `String` |
-| `&[u8]`, `Vec<u8>` | `RAW` | `RAW` and `LONG RAW`, as `Vec<u8>` |
+| `&str`, `String`, `char` | `VARCHAR2` | text of any kind, `ROWID`, `JSON` and `XMLTYPE`, not as `char` |
+| `&[u8]`, `Vec<u8>` | `RAW` | `RAW` and `LONG RAW` |
 | `DateTime` | `TIMESTAMP`, with a time zone if it has one | `DATE` and every `TIMESTAMP` |
 | `Interval` | `INTERVAL DAY TO SECOND` | the same |
-| `Lob` | `CLOB` or `BLOB` | `CLOB` and `BLOB` |
+| `YearMonth` | `INTERVAL YEAR TO MONTH` | the same |
+| `Lob` | `CLOB` or `BLOB` | `CLOB`, `BLOB` and `BFILE` |
+| `Object` | an [object or a collection](objects.md) | the same |
+| `Vec<f32>`, `Vec<f64>`, `Vec<i8>`, `Vector` | `VECTOR` | the same, since Oracle 23 |
 | `Option<T>` | NULL for `None` | NULL too |
 
 Everything is a [`Value`](https://docs.rs/oracle-thin/latest/oracle_thin/enum.Value.html) in between, which you can use directly too.
@@ -77,6 +80,49 @@ If you want all of them anyway, connect with [`inline_lobs`](connections.md#sett
 
 To write one, send a text or bytes as they are. `create_lob` makes one on the server, for functions and blocks that need more than 32,767 bytes.
 
+### A part of one
+
+A very large one doesn't have to be in memory as a whole. This reads a piece of it, and changes another:
+
+```rust,no_run
+# use oracle_thin::{Connection, Lob, Result};
+# async fn run(connection: Connection) -> Result<()> {
+let sql = "SELECT body FROM reports WHERE id = :1 FOR UPDATE";
+let mut body: Lob = connection.query_one(sql, (7,)).await?.get("body")?;
+let start = connection.read_lob_part(&body, 0, 1000).await?;
+
+let end = connection.lob_size(&body).await?;
+connection.write_lob(&mut body, end, "one more line").await?;
+connection.commit().await?;
+# Ok(())
+# }
+```
+
+Places count from 0, in bytes for a `BLOB`. For a `CLOB` they count characters as UTF-16 does, where an emoji is two. `trim_lob` cuts off the end.
+
+### Files next to the database
+
+A `BFILE` is a `Lob` too, which can only be read. `file_exists` tells whether the file is there.
+
+## Vectors
+
+Since Oracle 23, a list of numbers can be a `VECTOR`:
+
+```rust,no_run
+# use oracle_thin::{Connection, Result};
+# async fn run(connection: Connection, question: Vec<f32>) -> Result<()> {
+let sql = "SELECT id, embedding FROM documents
+           ORDER BY VECTOR_DISTANCE(embedding, :1, COSINE) FETCH FIRST 5 ROWS ONLY";
+for row in connection.query(sql, (question,)).await? {
+    let embedding: Vec<f32> = row.get("embedding")?;
+    println!("{}: {} numbers", row.get::<i64>("id")?, embedding.len());
+}
+# Ok(())
+# }
+```
+
+`Vector` is for binary and sparse ones.
+
 ## What can't be read
 
-Object types, `VECTOR`, `BFILE`, `UROWID` and cursors inside a query are an error that names the column. Convert them in SQL, for example with `TO_CHAR` or `JSON_OBJECT`. [Known limits](limits.md) has the rest.
+Cursors inside a query, `ANYDATA` and `REF` are an error that names the column. Convert them in SQL. [Known limits](limits.md) has the rest.

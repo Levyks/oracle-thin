@@ -5,6 +5,7 @@ import Explorer from '../components/Explorer.astro';
 import Footer from '../components/Footer.astro';
 import Install from '../components/Install.astro';
 import Source from '../components/Source.astro';
+import { far } from '../data/measures';
 import { url } from '../lib/url';
 import connections from '../../../docs/connections.md?raw';
 
@@ -77,11 +78,11 @@ const servers = [
     <section>
       <div class="intro">
         <h2>Fewer trips, less work</h2>
-        <p>A page of 100 rows is one trip to the server. So is a list of 50,000, with its commit.</p>
-        <p>The table compares it with Oracle’s own <code>oracledb</code>, and with <code>oracle-rs</code>, which it started from.</p>
+        <p>A page of 100 rows is one trip to the server. So is a list of 50,000 with its commit, or <a href={url('guides/writing/#several-statements-in-one-trip')}>ten different statements</a>.</p>
+        <p>The table compares it with Oracle’s own <code>oracledb</code>, and with <code>oracle-rs</code>, over a network where a trip takes a millisecond.</p>
         <p><a href={url('performance/')}>All measurements</a></p>
       </div>
-      <Compared names={['One row by key', '100 rows of numbers', '50 rows with a CLOB of 2 KB', 'Insert and commit one row', '100,000 rows']} />
+      <Compared of={far} names={['One row by key', '10 rows by key, one query each', '200 rows with a CLOB of 2 KB', 'Insert and commit one row', '100,000 rows']} />
     </section>
 
     <section>

@@ -28,4 +28,4 @@ None of these happen here, and the driver is [faster](https://levyks.github.io/o
 
 ## What you lose
 
-`oracle-rs` can do some things that this driver can't: wallets, `VECTOR`, object types and collections, scrollable cursors, `BFILE`, and changing a part of a LOB. If you need one of them, look at [Oracle's own driver](which-driver.md) too.
+`oracle-rs` can do two things that this driver can't: wallets, and scrollable cursors.

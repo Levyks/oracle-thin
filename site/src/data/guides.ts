@@ -9,10 +9,12 @@ export const guides = [
   ] },
   { title: 'Use', items: [
     ['queries', 'Queries', 'Parameters, your own types, large results.'],
-    ['writing', 'Insert, update and delete', 'Lists, committing, and what a statement returns.'],
-    ['values', 'Values', 'Which type fits which column, numbers, dates, CLOB and BLOB.'],
+    ['writing', 'Insert, update and delete', 'Lists, committing, several statements in one trip.'],
+    ['values', 'Values', 'Which type fits which column, numbers, dates, CLOB and BLOB, vectors.'],
+    ['objects', 'Objects and collections', 'Types made with CREATE TYPE, and records of packages.'],
+    ['arrow', 'Apache Arrow', 'Results as columns, and batches as parameters.'],
     ['plsql', 'PL/SQL', 'Blocks, parameters that are filled, cursors, DBMS_OUTPUT.'],
-    ['connections', 'Connections', 'URLs, settings, pools, time limits, encryption.'],
+    ['connections', 'Connections', 'URLs, settings, logins, pools, time limits, encryption.'],
     ['errors', 'Errors', 'What each means, and whether the connection goes on.'],
   ] },
   { title: 'Reference', items: [

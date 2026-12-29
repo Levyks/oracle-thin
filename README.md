@@ -29,33 +29,35 @@ async fn main() -> Result<()> {
 - **[Oracle 11g](docs/old-servers.md)**, without an old client to install. Other drivers without a client begin with 12.1.
 - **Every row and every digit.** `query` returns the whole result, and a `NUMBER` that doesn't fit the type you ask for is an error, never another number. [Correctness](docs/correctness.md) says how that is checked.
 - **Parameters** as a tuple or by name, and rows as tuples or [your own types](docs/queries.md#your-own-types).
-- **[Lists](docs/writing.md#lists)** of any length in one trip to the server, with the commit in the same one if you like.
+- **Few trips.** A [list](docs/writing.md#lists) of any length is one, with the commit in it if you like. A [pipeline](docs/writing.md#several-statements-in-one-trip) sends different statements together, and the next rows of a large result are on their way while you use the last ones.
 - **[PL/SQL](docs/plsql.md)**: `OUT` and `IN OUT` parameters, `REF CURSOR`, `RETURNING … INTO`.
-- **[Large values](docs/values.md#clob-and-blob)**: `CLOB`, `BLOB`, `LONG` and `JSON`.
-- **[Connections](docs/connections.md)**: a pool, TLS, and calls that can be cancelled without losing the connection.
+- **Every type**: [objects and collections](docs/objects.md), [`CLOB`, `BLOB`, `BFILE`](docs/values.md#clob-and-blob), `JSON`, `XMLTYPE` and [`VECTOR`](docs/values.md#vectors).
+- **[Apache Arrow](docs/arrow.md)**: results as columns, and batches as parameters.
+- **[Connections](docs/connections.md)**: a pool, TLS, proxy users, administrators, and calls that can be cancelled without losing the connection.
 
 | Feature | Adds |
 | --- | --- |
 | `tls` (on by default) | encrypted connections, by rustls |
 | `deadpool` | a pool |
+| `arrow` | results and parameters as columns of Apache Arrow |
 | `chrono`, `decimal`, `uuid`, `json` | the types of `chrono`, `rust_decimal`, `uuid` and `serde_json` as values |
 
-It doesn't do wallets, object types, `VECTOR` and scrollable cursors. [Known limits](docs/limits.md) has the whole list, and [Which driver?](docs/which-driver.md) compares it with the others, one of which is Oracle's own.
+It doesn't do wallets, which many databases in Oracle's cloud need, and scrollable cursors. [Known limits](docs/limits.md) has the whole list, and [Which driver?](docs/which-driver.md) compares it with the others, one of which is Oracle's own.
 
 ## Speed
 
-Next to `oracledb` 26.0.0-beta.7, which is Oracle's own, and `oracle-rs` 0.1.7, on Oracle 23 in a container on the same machine:
+Next to `oracledb` 26.0.0-beta.7, which is Oracle's own, and `oracle-rs` 0.1.7, on Oracle 23, over a network where a trip to the server and back takes one millisecond:
 
 | | oracle-thin | oracledb | oracle-rs |
 | --- | --- | --- | --- |
-| One row by key | 449 µs | 441 µs | 480 µs |
-| 100 rows of numbers | 518 µs | 564 µs | 698 µs |
-| 50 rows with a CLOB of 2 KB | 1.3 ms | 1.3 ms | 26.0 ms |
-| Insert and commit one row | 1.8 ms | 2.2 ms | 2.3 ms |
-| 20,000 rows of longer texts | 62.3 ms | 84.2 ms | fails |
-| 100,000 rows | 45.4 ms | 124.2 ms | stops after 100 |
+| One row by key | 2.6 ms | 2.6 ms | 2.6 ms |
+| Ten rows by key, one query each | 2.8 ms | 26.2 ms | 26.2 ms |
+| 200 rows with a CLOB of 2 KB | 4.8 ms | 6.7 ms | fails |
+| Insert and commit one row | 7.3 ms | 9.8 ms | 9.9 ms |
+| 20,000 rows of longer texts | 81 ms | 131 ms | fails |
+| 100,000 rows | 57 ms | 336 ms | stops after 100 |
 
-[How it was measured](https://levyks.github.io/oracle-thin/performance/). `cargo run --release` in `bench` repeats it.
+[How it was measured](https://levyks.github.io/oracle-thin/performance/). It has the numbers without a network too, and `cargo run --release` in `bench` repeats them.
 
 ## Working on it
 

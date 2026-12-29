@@ -17,7 +17,7 @@ If the database only has a SID, write `oracle://me:secret@old-server/?sid=ORCL`.
 
 ## What works
 
-Everything in these guides, as long as the server has it: lists, `RETURNING`, blocks with `OUT` and `IN OUT` parameters, cursors, `CLOB` and `BLOB` of any size, named parameters, pools, and stopping calls. All tests of the driver run on 11.2 as they do on 19c and 23ai. Only what 11g doesn't have is left out of them.
+Everything in these guides, as long as the server has it: lists, `RETURNING`, blocks with `OUT` and `IN OUT` parameters, cursors, objects and collections, `CLOB` and `BLOB` of any size, Arrow, named parameters, pools, and stopping calls. All tests of the driver run on 11.2 as they do on 19c and 23ai. Only what 11g doesn't have is left out of them.
 
 One program can use old and new servers at the same time.
 
@@ -67,11 +67,14 @@ let has_fetch_first = connection.server_version() >= [12, 1, 0, 0, 0];
 ## What the driver takes care of
 
 - **Long texts.** 11g takes 4000 bytes of text in SQL, where newer servers can take 32,767. Longer ones for a `CLOB` or `LONG` are sent in the way that it accepts.
+- **Emoji in long texts.** 11g turns a long text into its own form piece by piece, and destroys some emoji and rare letters on the way. The driver sends and reads such a text in a form where that doesn't happen.
 - **Lists that fail.** For a list of `INSERT … VALUES`, 11g says that every row worked, also when one failed. The driver gives you the right number in `worked`.
 - **Passwords.** It logs in with the kind of password that 11g has, and with the newer ones.
 
 ## What to watch out for
 
 - An account whose password was set before 11g, and never since, has to get it set again. The error says so.
+- A password that has expired can't be replaced while logging in, only by somebody else. Changing one that is still valid works.
+- Types of packages can't be parameters. Types that were made with `CREATE TYPE` can.
 - 11.1 has the same protocol, but only 11.2 is tested. Anything before that is refused.
 - The encryption of 11g is old. If it can't do TLS 1.2, use a tunnel for a network that you don't trust.

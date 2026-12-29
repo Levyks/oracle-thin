@@ -1,8 +1,8 @@
 ---
 import { drivers, measures, time, type Measure } from '../data/measures';
-interface Props { names?: string[]; allocations?: boolean }
-const { names, allocations = false } = Astro.props;
-const shown = names ? names.map((name) => measures.find((m) => m.name === name)!) : measures;
+interface Props { of?: Measure[]; names?: string[]; allocations?: boolean }
+const { of = measures, names, allocations = false } = Astro.props;
+const shown = names ? names.map((name) => of.find((m) => m.name === name)!) : of;
 /** How long the lines are, next to the slowest of them. */
 const part = (micros: number, m: Measure) => `${Math.max(2, (100 * micros) / Math.max(...m.results.map((r) => (typeof r === 'string' ? 0 : r[0]))))}%`;
 ---
