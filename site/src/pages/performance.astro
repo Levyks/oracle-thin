@@ -5,10 +5,10 @@ import Footer from '../components/Footer.astro';
 import { url } from '../lib/url';
 const file = (path: string) => `https://github.com/Levyks/oracle-thin/blob/main/${path}`;
 ---
-<Base title="Speed" section="performance" description="How fast oracle-thin is, next to oracle-rs, and why.">
+<Base title="Speed" section="performance" description="How fast oracle-thin is, next to Oracle’s own Rust driver and oracle-rs, and why.">
   <main id="main" class="wrap">
     <h1>Speed</h1>
-    <p class="lead">The same work with both of the Rust drivers that need no client of Oracle's. Shorter is better.</p>
+    <p class="lead">The same work with the Rust drivers that need no client of Oracle’s: this one, <code>oracledb</code>, which is Oracle’s own, and <code>oracle-rs</code>. Shorter is better.</p>
     <div class="numbers"><Compared allocations /></div>
     <p class="under">Median time of a call, with the server's part in it. Allocations are how often the driver and the calling program asked for memory in it.</p>
 
@@ -18,8 +18,9 @@ const file = (path: string) => `https://github.com/Levyks/oracle-thin/blob/main/
     <p>For large results the driver matters too. Values are read straight from what arrived, without copies in between, and a number becomes an <code>i64</code> or <code>f64</code> without being written as text first. What is left to allocate is the row, and each text you get.</p>
 
     <h2>How it was measured</h2>
-    <p>In December 2026, on a Windows 11 laptop that was busy with other work, with Oracle 23 in a container on the same machine. Both drivers took turns, on one connection each, as release builds. Over a real network each trip takes longer, so fewer trips matter more.</p>
-    <p>Both have to read the same values, or it counts as a failure. <code>oracle-rs</code> got a new connection before it reached its limit of 299 statements, and its <code>commit</code> is a call of its own, because it has nothing else.</p>
+    <p>In December 2026, on a Windows 11 laptop that was busy with other work, with Oracle 23 in a container on the same machine. The drivers took turns, on one connection each, as release builds. Over a real network each trip takes longer, so fewer trips matter more.</p>
+    <p>All have to read the same values, or it counts as a failure. <code>oracledb</code> 26.0.0-beta.7 was set up as its guide for tuning says: 128 rows at first, and 1,000 each time after that. Without that, it asks for 2 and 100. It blocks its thread, so an async program would add a little for <code>spawn_blocking</code>.</p>
+    <p><code>oracle-rs</code> 0.1.7 got a new connection before it reached its limit of 299 statements. For both of them, <code>commit</code> is a call of its own, because they have nothing else.</p>
     <p>Repeat it with <code>cargo run --release</code> in <a href={file('bench/src/main.rs')}><code>bench</code></a>.</p>
   </main>
   <Footer />

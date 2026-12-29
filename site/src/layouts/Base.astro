@@ -7,8 +7,8 @@ import Mark from '../components/Mark.astro';
 import Search from '../components/Search.astro';
 import { url } from '../lib/url';
 interface Props { title: string; description?: string; section?: string }
-const { title, description = 'An async Oracle driver for Rust that needs none of Oracle\'s client libraries. Every row, exact numbers, and typed reads.', section } = Astro.props;
-const nav = [['guides', 'Guides', 'guides/getting-started/'], ['correctness', 'Correctness', 'guides/correctness/'], ['performance', 'Speed', 'performance/']];
+const { title, description = 'An async Oracle driver for Rust, for servers from 11g to 23, that needs none of the client libraries.', section } = Astro.props;
+const nav = [['guides', 'Guides', 'guides/getting-started/'], ['old-servers', 'Oracle 11g', 'guides/old-servers/'], ['correctness', 'Correctness', 'guides/correctness/'], ['performance', 'Speed', 'performance/']];
 ---
 <!doctype html>
 <html lang="en">

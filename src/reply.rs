@@ -31,6 +31,7 @@ pub mod message {
     pub const FLUSH_OUT_BINDS: u8 = 19;
     pub const BIT_VECTOR: u8 = 21;
     pub const SERVER_PIGGYBACK: u8 = 23;
+    pub const FAST_LOG_IN: u8 = 34;
 }
 
 /// What a call asked for, which decides how some parts look.
@@ -544,12 +545,19 @@ impl Reply {
             };
             input.mark();
         }
-        let locator = match input.bytes() {
-            Ok(locator) => locator.unwrap_or_default().into(),
-            Err(e) => {
-                self.lob = Some(lob);
-                return Err(e);
-            }
+        let long_locator;
+        let locator = match input.short() {
+            Some(locator) => locator.unwrap_or_default(),
+            None => match input.bytes() {
+                Ok(locator) => {
+                    long_locator = locator.unwrap_or_default();
+                    &long_locator
+                }
+                Err(e) => {
+                    self.lob = Some(lob);
+                    return Err(e);
+                }
+            },
         };
         let PartialLob { size, is_utf16, data } = lob;
         let data = data.unwrap_or_default();
@@ -568,7 +576,7 @@ impl Reply {
             }
             _ => {}
         }
-        Ok(Value::Lob(Lob { locator, ty, size }))
+        Ok(Value::Lob(Lob { locator: locator.into(), ty, size }))
     }
 
     fn error(&self, input: &mut Input) -> Result<End> {
@@ -788,11 +796,21 @@ fn sized<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
 }
 
 pub fn utf16(bytes: &[u8]) -> Result<String> {
-    let (units, rest) = bytes.as_chunks();
-    let units = units.iter().map(|unit| u16::from_be_bytes(*unit));
-    let text: Result<String, _> = char::decode_utf16(units).collect();
     let bad = || Error::Data("a text isn't UTF-16".to_owned());
-    text.ok().filter(|_| rest.is_empty()).ok_or_else(bad)
+    let (units, rest) = bytes.as_chunks();
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    // Most long texts are plain, and this is much quicker for them.
+    if units.iter().fold(true, |plain, [high, low]| plain & (*high == 0 && *low < 128)) {
+        return text(units.iter().map(|[_, low]| *low).collect());
+    }
+    // The letters of most languages have two bytes in UTF-8.
+    let mut text = String::with_capacity(bytes.len());
+    for letter in char::decode_utf16(units.iter().map(|unit| u16::from_be_bytes(*unit))) {
+        text.push(letter.map_err(|_| bad())?);
+    }
+    Ok(text)
 }
 
 /// As Oracle writes it: `+01-02`.
@@ -822,4 +840,23 @@ fn rowid(input: &mut Input) -> Result<Value> {
         }
     }
     Ok(Value::String(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_in_utf16() {
+        let long = "x".repeat(5000);
+        for expected in
+            ["", "plain", "é", "aé€😀z", "\u{7f}\u{80}", "\u{0}a", &long, &(long.clone() + "€")]
+        {
+            let bytes: Vec<_> = expected.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            assert_eq!(utf16(&bytes).unwrap(), expected);
+        }
+        // Half a letter, and half a pair of units.
+        assert!(utf16(&[0, 97, 0]).is_err());
+        assert!(utf16(&[0xd8, 0]).is_err());
+    }
 }

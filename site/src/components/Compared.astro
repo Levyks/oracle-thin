@@ -1,42 +1,42 @@
 ---
-import { measures, time, type Measure } from '../data/measures';
+import { drivers, measures, time, type Measure } from '../data/measures';
 interface Props { names?: string[]; allocations?: boolean }
 const { names, allocations = false } = Astro.props;
 const shown = names ? names.map((name) => measures.find((m) => m.name === name)!) : measures;
-/** How long the lines are, next to the slower of the two. */
-const part = (value: number, m: Measure) => `${Math.max(2, (100 * value) / Math.max(m.ours, m.theirs as number))}%`;
-const both = (m: Measure) => typeof m.theirs === 'number';
-const count = (n: number | undefined) => `${n!.toLocaleString('en')} allocations`;
+/** How long the lines are, next to the slowest of them. */
+const part = (micros: number, m: Measure) => `${Math.max(2, (100 * micros) / Math.max(...m.results.map((r) => (typeof r === 'string' ? 0 : r[0]))))}%`;
 ---
-<table>
-  <thead><tr><th></th><th>oracle-thin</th><th>oracle-rs 0.1.7</th></tr></thead>
-  <tbody>
-    {shown.map((m) => (
-      <tr>
-        <th scope="row">{m.name}</th>
-        <td class="ours"><b>{time(m.ours)}</b>{both(m) && <i style={`--part:${part(m.ours, m)}`} />}{allocations && <small>{count(m.allocations[0])}</small>}</td>
-        {both(m)
-          ? <td>{time(m.theirs as number)}<i style={`--part:${part(m.theirs as number, m)}`} />{allocations && <small>{count(m.allocations[1])}</small>}</td>
-          : <td class="none">{m.theirs}</td>}
-      </tr>
-    ))}
-  </tbody>
-</table>
+<div class="scroll" tabindex="0" role="region" aria-label="Comparison">
+  <table>
+    <thead><tr><th></th>{drivers.map((name) => <th>{name}</th>)}</tr></thead>
+    <tbody>
+      {shown.map((m) => (
+        <tr>
+          <th scope="row">{m.name}</th>
+          {m.results.map((r) => typeof r === 'string'
+            ? <td class="none">{r}</td>
+            : <td>{time(r[0])}<i style={`--part:${part(r[0], m)}`} />{allocations && <small>{r[1].toLocaleString('en')} allocations</small>}</td>)}
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>
 <style>
-  table { width: 100%; border-collapse: collapse; align-self: start; }
+  .scroll { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  table { width: 100%; border-collapse: collapse; }
   th, td { padding: 12px 24px 12px 0; border-bottom: 1px solid var(--line); text-align: left; font-weight: 400; vertical-align: top; }
   thead th { padding-top: 0; font-size: 0.88rem; color: var(--muted); }
   tbody th { font-weight: 500; }
-  td { width: 28%; }
-  b { font-weight: 600; }
-  .none, small { color: var(--muted); }
+  td { width: 22%; }
+  td:nth-child(2) { font-weight: 600; }
+  .none, small { color: var(--muted); font-weight: 400; }
   small { display: block; margin-top: 6px; font-size: 0.84rem; }
   i { display: block; width: var(--part); height: 4px; margin-top: 7px; border-radius: 2px; background: var(--line-strong); }
-  .ours i { background: var(--accent); }
+  td:nth-child(2) i { background: var(--accent); }
   @media (max-width: 620px) {
-    th, td { padding-right: 12px; font-size: 0.92rem; }
-    td { width: 31%; padding-right: 0; }
-    td.ours { padding-right: 14px; }
-    small { font-size: 0.76rem; }
+    th, td { padding-right: 10px; font-size: 0.84rem; }
+    thead th { font-size: 0.74rem; }
+    td { width: 24%; }
+    small { font-size: 0.7rem; }
   }
 </style>

@@ -1,7 +1,7 @@
 //! What each side can do. Both send a list of bytes with a meaning for each place.
 
 /// The newest field version this driver knows, of Oracle 23.4.
-const FIELD_VERSION: u8 = 24;
+pub const FIELD_VERSION: u8 = 24;
 
 /// What a server of some version sends or expects.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +31,17 @@ impl Capabilities {
             field_version: server.min(FIELD_VERSION),
             server,
             national_utf16: national_charset == 2000,
+        }
+    }
+
+    /// What this driver can do, for a server that didn't say yet what it can.
+    pub fn of_driver() -> Self {
+        Capabilities {
+            longest_text: 32_767,
+            large_chunks: true,
+            field_version: FIELD_VERSION,
+            server: FIELD_VERSION,
+            national_utf16: true,
         }
     }
 

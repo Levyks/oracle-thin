@@ -14,7 +14,7 @@ const at = order.findIndex((i) => i.slug === item.slug);
 const [before, after] = [order[at - 1], order[at + 1]];
 const groups = guides.map((g) => ({ title: g.title, items: g.items.map((i) => ({ href: url(`guides/${i.slug}/`), name: i.title })) }));
 ---
-<Docs title={item.title} description={item.note} section={item.slug === 'correctness' ? 'correctness' : 'guides'} groups={groups} headings={headings}>
+<Docs title={item.title} description={item.note} section={['correctness', 'old-servers'].includes(item.slug) ? item.slug : 'guides'} groups={groups} headings={headings}>
   <article class="prose"><Content /></article>
   <nav class="next" aria-label="More guides">
     {before && <a href={url(`guides/${before.slug}/`)}><small>Before</small>{before.title}</a>}

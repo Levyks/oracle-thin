@@ -1,6 +1,6 @@
 # oracle-thin
 
-An async driver for Oracle databases, written in Rust. It runs on tokio and needs none of Oracle's client libraries.
+An async driver for Oracle databases, written in Rust. It runs on tokio, needs none of Oracle's client libraries, and works with every server from **11g** to 23.
 
 ```rust,no_run
 use oracle_thin::{Connection, Result};
@@ -26,12 +26,12 @@ async fn main() -> Result<()> {
 
 ## What it does
 
+- **[Oracle 11g](docs/old-servers.md)**, without an old client to install. Other drivers without a client begin with 12.1.
 - **Every row and every digit.** `query` returns the whole result, and a `NUMBER` that doesn't fit the type you ask for is an error, never another number. [Correctness](docs/correctness.md) says how that is checked.
 - **Parameters** as a tuple or by name, and rows as tuples or [your own types](docs/queries.md#your-own-types).
 - **[Lists](docs/writing.md#lists)** of any length in one trip to the server, with the commit in the same one if you like.
 - **[PL/SQL](docs/plsql.md)**: `OUT` and `IN OUT` parameters, `REF CURSOR`, `RETURNING … INTO`.
 - **[Large values](docs/values.md#clob-and-blob)**: `CLOB`, `BLOB`, `LONG` and `JSON`.
-- **Servers from 11g to 23**, each in its own protocol.
 - **[Connections](docs/connections.md)**: a pool, TLS, and calls that can be cancelled without losing the connection.
 
 | Feature | Adds |
@@ -40,20 +40,20 @@ async fn main() -> Result<()> {
 | `deadpool` | a pool |
 | `chrono`, `decimal`, `uuid`, `json` | the types of `chrono`, `rust_decimal`, `uuid` and `serde_json` as values |
 
-It doesn't do wallets, object types, `VECTOR` and scrollable cursors. [Known limits](docs/limits.md) has the whole list.
+It doesn't do wallets, object types, `VECTOR` and scrollable cursors. [Known limits](docs/limits.md) has the whole list, and [Which driver?](docs/which-driver.md) compares it with the others, one of which is Oracle's own.
 
 ## Speed
 
-Next to `oracle-rs` 0.1.7, on Oracle 23 in a container on the same machine:
+Next to `oracledb` 26.0.0-beta.7, which is Oracle's own, and `oracle-rs` 0.1.7, on Oracle 23 in a container on the same machine:
 
-| | oracle-thin | oracle-rs |
-| --- | --- | --- |
-| One row by key | 451 µs | 484 µs |
-| 100 rows of numbers | 521 µs | 709 µs |
-| 50 rows with a CLOB of 2 KB | 1.3 ms | 26.2 ms |
-| Insert and commit one row | 5.1 ms | 5.6 ms |
-| Insert and commit 1,000 rows | 5.4 ms | fails |
-| 100,000 rows | 48.2 ms | stops after 100 |
+| | oracle-thin | oracledb | oracle-rs |
+| --- | --- | --- | --- |
+| One row by key | 511 µs | 498 µs | 570 µs |
+| 100 rows of numbers | 567 µs | 636 µs | 779 µs |
+| 50 rows with a CLOB of 2 KB | 1.4 ms | 1.6 ms | 27.5 ms |
+| Insert and commit one row | 8.1 ms | 8.1 ms | 8.1 ms |
+| 20,000 rows of longer texts | 71.2 ms | 103.7 ms | fails |
+| 100,000 rows | 56.1 ms | 147.5 ms | stops after 100 |
 
 [How it was measured](https://levyks.github.io/oracle-thin/performance/). `cargo run --release` in `bench` repeats it.
 

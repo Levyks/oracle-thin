@@ -20,6 +20,7 @@ This driver started as [`oracle-rs`](https://github.com/stiang/oracle-rs) by Sti
 We compared both on Oracle 21 and 23 in December 2026, with version 0.1.7 of `oracle-rs`, which was the latest then:
 
 - It returns the first 100 rows of a query, and says that there are no more.
+- It doesn't connect to [Oracle 11g](old-servers.md), as it begins with 12.1.
 - It never closes a statement, so its connection breaks after 299 of them.
 - Batches of 1,000 small rows, and some results that need several packets, end with an error.
 
@@ -27,4 +28,4 @@ None of these happen here, and the driver is [faster](https://levyks.github.io/o
 
 ## What you lose
 
-`oracle-rs` can do some things that this driver can't: wallets, `VECTOR`, object types and collections, scrollable cursors, `BFILE`, and changing a part of a LOB. If you need one of them, stay with it.
+`oracle-rs` can do some things that this driver can't: wallets, `VECTOR`, object types and collections, scrollable cursors, `BFILE`, and changing a part of a LOB. If you need one of them, look at [Oracle's own driver](which-driver.md) too.

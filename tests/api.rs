@@ -296,6 +296,36 @@ async fn how_much_of_a_list_worked() {
     .await;
 }
 
+/// The ways of `docs/old-servers.md`, which work everywhere.
+#[tokio::test]
+async fn sql_that_every_version_has() {
+    with_table(connect().await, "id NUMBER, name VARCHAR2(80)", async |connection, table| {
+        let numbers = format!("{table}_n");
+        connection.execute(&format!("CREATE SEQUENCE {numbers}"), ()).await.unwrap();
+        let insert =
+            format!("INSERT INTO {table} VALUES ({numbers}.NEXTVAL, :1) RETURNING id INTO :2");
+        let mut ids = Vec::new();
+        for i in 0..100 {
+            let params = (format!("n{i:03}"), Value::out(OracleType::Number));
+            let result = connection.execute(&insert, params).await.unwrap();
+            ids.push(result.output::<i64>(0).unwrap());
+        }
+        connection.commit().await.unwrap();
+        let page = format!(
+            "SELECT id, name FROM (
+                 SELECT q.*, ROWNUM AS place FROM (
+                     SELECT id, name FROM {table} ORDER BY name
+                 ) q WHERE ROWNUM <= :last
+             ) WHERE place > :skip"
+        );
+        let rows = connection.query_as::<(i64, String)>(&page, params! { skip: 40, last: 60 });
+        let expected = (40..60).map(|i| (ids[i], format!("n{i:03}"))).collect::<Vec<_>>();
+        assert_eq!(rows.await.unwrap(), expected);
+        connection.execute(&format!("DROP SEQUENCE {numbers}"), ()).await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn first_rows() {
     let sql = "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000";

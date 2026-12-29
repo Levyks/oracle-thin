@@ -3,6 +3,8 @@
 export const guides = [
   { title: 'Start', items: [
     ['getting-started', 'Your first query', 'From an empty project to rows of a table.'],
+    ['which-driver', 'Which driver?', 'This one, Oracle’s own, and the others, side by side.'],
+    ['old-servers', 'Oracle 11g', 'What works with old servers, and the SQL that they lack.'],
     ['from-oracle-rs', 'Coming from oracle-rs', 'What is called what, what you gain, and what you lose.'],
   ] },
   { title: 'Use', items: [

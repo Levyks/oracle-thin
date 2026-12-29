@@ -13,7 +13,7 @@ cargo add oracle-thin
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-Nothing of Oracle's has to be installed, neither here nor where your program runs.
+Nothing of Oracle's has to be installed, neither here nor where your program runs. That is also true if your database is an [Oracle 11g](old-servers.md).
 
 ## Connect and ask
 
@@ -55,3 +55,4 @@ Oracle starts a transaction with the first change, and there is no mode that sav
 - [Queries](queries.md): parameters, your own types, large results.
 - [Insert, update and delete](writing.md): lists, and what a statement returns.
 - [Connections](connections.md): pools, encryption, time limits.
+- [Which driver?](which-driver.md): this one, Oracle's own, and the others.

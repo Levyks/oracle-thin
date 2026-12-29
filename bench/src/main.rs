@@ -1,10 +1,11 @@
-//! Compares this driver with `oracle-rs`, on a server in ORACLE_THIN_URL:
+//! Compares this driver with `oracledb`, which is Oracle's own, and with `oracle-rs`, on a server in
+//! ORACLE_THIN_URL:
 //!
 //! `cargo run --release -- [part of a name] [alone]`
 //!
 //! With `alone`, only this driver runs, and ten times as often, which is for a profiler.
 //!
-//! Both do the same work in turns, and what they read is compared. The time that passes has the
+//! All do the same work in turns, and what they read is compared. The time that passes has the
 //! server's part in it, the CPU time and the allocations haven't. `oracle-rs` 0.1.7 never closes a
 //! statement on the server, which allows 300, so it gets a new connection for each round.
 
@@ -159,6 +160,52 @@ mod other {
     }
 }
 
+/// Oracle's own driver. It has no `async`, so a call keeps its thread busy until it is done.
+mod official {
+    use super::*;
+    use oracledb::{BindParameters, Config, Connection, ToDbValue};
+
+    pub fn open(url: &str) -> Result<Connection, Failure> {
+        let rest = url.trim_start_matches("oracle://");
+        let (login, address) = rest.split_once('@').ok_or("no user")?;
+        let (user, password) = login.split_once(':').ok_or("no password")?;
+        let config =
+            Config::default().set_credentials(user, password).set_connect_string(address)?;
+        Ok(oracledb::connect(config)?)
+    }
+
+    pub fn read(c: &Connection, sql: &str, most: i64) -> Result<Found, Failure> {
+        let mut found = (0, 0.0);
+        // Unless told, it asks for 2 rows at first and for 100 each time after that. Its guide for
+        // tuning says to ask for more.
+        let statement = c.statement(sql)?.prefetch_rows(128).fetch_array_size(1000);
+        let mut statement = statement.build()?;
+        for row in statement.query(&[&most])? {
+            let row = row?;
+            found.0 += 1;
+            for (i, column) in row.columns().iter().enumerate() {
+                found.1 += match column.db_type().name() {
+                    "DB_TYPE_NUMBER" => row.get::<Option<f64>>(i)?.unwrap_or(0.0),
+                    "DB_TYPE_TIMESTAMP" => 0.0,
+                    _ => row.get::<Option<&str>>(i)?.map_or(0.0, |text| text.len() as f64),
+                };
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn insert(c: &Connection, batch: i64) -> Result<Found, Failure> {
+        let rows: Vec<_> =
+            (0..batch).map(|id| (id, format!("name {id}"), id as f64 / 4.0)).collect();
+        let rows: Vec<[&dyn ToDbValue; 3]> =
+            rows.iter().map(|(id, name, price)| [id as _, name as _, price as _]).collect();
+        let rows: Vec<&[&dyn ToDbValue]> = rows.iter().map(|row| &row[..]).collect();
+        let done = c.execute_batch(INSERT, BindParameters::Slice(&rows))?.rows_affected();
+        c.commit()?;
+        Ok((done, 0.0))
+    }
+}
+
 #[derive(Default)]
 struct Side {
     times: Vec<Duration>,
@@ -231,6 +278,7 @@ async fn main() -> Result<(), Failure> {
     let alone = std::env::args().nth(2).is_some_and(|arg| arg == "alone");
     let ours = thin::open(&url).await?;
     prepare(&ours).await?;
+    let theirs = official::open(&url)?;
     ours.execute("TRUNCATE TABLE thin_bench_target", ()).await?;
     println!("median time, then for each run: CPU time, allocations, and what was found");
     for (name, work, times) in [
@@ -252,7 +300,7 @@ async fn main() -> Result<(), Failure> {
             continue;
         }
         println!("{name}");
-        let (mut a, mut b) = (Side::default(), Side::default());
+        let (mut a, mut b, mut c) = (Side::default(), Side::default(), Side::default());
         for round in 0..6 {
             // The first one is for warming up.
             let times = if round == 0 { 1 } else { times };
@@ -268,6 +316,23 @@ async fn main() -> Result<(), Failure> {
                 }
                 Work::Insert(batch) => {
                     a.run(times, async || thin::insert(&ours, *batch).await).await;
+                }
+            }
+            if !alone {
+                match &work {
+                    Work::Connect => {
+                        let work = async || {
+                            official::open(&url)?.close()?;
+                            Ok((0, 0.0))
+                        };
+                        c.run(times, work).await;
+                    }
+                    Work::Read(sql, most) => {
+                        c.run(times, async || official::read(&theirs, sql, *most)).await;
+                    }
+                    Work::Insert(batch) => {
+                        c.run(times, async || official::insert(&theirs, *batch)).await;
+                    }
                 }
             }
             if !alone && b.failure.is_none() {
@@ -288,19 +353,22 @@ async fn main() -> Result<(), Failure> {
                 }
             }
             if round == 0 {
-                let failure = (a.failure.take(), b.failure.take());
-                (a, b) = (Side::default(), Side::default());
-                (a.failure, b.failure) = failure;
+                for side in [&mut a, &mut b, &mut c] {
+                    *side = Side { failure: side.failure.take(), ..Side::default() };
+                }
             }
         }
         a.print("oracle-thin");
         if alone {
             continue;
         }
-        if b.failure.is_none() && !same(a.found, b.found) {
-            b.failure = Some(format!("found {:?} without an error", b.found.unwrap_or_default()));
+        for (side, name) in [(&mut c, "oracledb"), (&mut b, "oracle-rs")] {
+            if side.failure.is_none() && !same(a.found, side.found) {
+                let found = side.found.unwrap_or_default();
+                side.failure = Some(format!("found {found:?} without an error"));
+            }
+            side.print(name);
         }
-        b.print("oracle-rs");
     }
     Ok(())
 }

@@ -17,6 +17,12 @@ const promises: [string, string, string, boolean][] = [
   ['NULL', 'String', 'an error, unless you ask for an Option', false],
   ['2026-01-02 15:30', 'NaiveDate', 'an error, as it has a time', false],
 ];
+const drivers = [
+  ['oracle-thin', '11g', 'Yes', 'No'],
+  ['oracledb, by Oracle', '12.1', 'No', 'No'],
+  ['oracle-rs', '12.1', 'Yes', 'No'],
+  ['oracle', 'Depends on the client', 'No', 'Yes'],
+];
 const servers = [
   ['Oracle 23', 'All tests, in its own protocol and in that of version 19'],
   ['Oracle 21', 'The same'],
@@ -30,7 +36,7 @@ const servers = [
     <header>
       <h1>Oracle from Rust,<br />with nothing to install</h1>
       <div>
-        <p>oracle-thin is an async driver that speaks Oracle’s protocol itself. It needs none of Oracle’s client libraries, returns every row and every digit, and works with servers from 11g to 23.</p>
+        <p>oracle-thin is an async driver that speaks Oracle’s protocol itself, with every server from 11g to 23. It needs none of Oracle’s client libraries, and returns every row and every digit.</p>
         <div class="go">
           <a class="button primary" href={url('guides/getting-started/')}>Get started</a>
           <Install />
@@ -40,6 +46,20 @@ const servers = [
 
     <Explorer />
     <p class="real">A test runs these programs and records what they print. The driver is young and <a href={url('guides/limits/')}>experimental</a>, so test it with your own data first.</p>
+
+    <section>
+      <div class="intro">
+        <h2>Works with 11g too</h2>
+        <p>Old databases stay for years. You don’t have to keep an old client library around for them: the driver finds out which server it talks to, and speaks its protocol.</p>
+        <p>All of its tests run on 11.2 too. One program can use old and new servers side by side.</p>
+        <p><a href={url('guides/old-servers/')}>Oracle 11g</a></p>
+        <p><a href={url('guides/which-driver/')}>Which driver?</a></p>
+      </div>
+      <table class="facts drivers">
+        <thead><tr><th>Driver for Rust</th><th>Oldest server</th><th>Async</th><th>Needs a client</th></tr></thead>
+        <tbody>{drivers.map(([name, ...cells], i) => <tr class:list={{ own: !i }}><th scope="row">{name}</th>{cells.map((c) => <td>{c}</td>)}</tr>)}</tbody>
+      </table>
+    </section>
 
     <section>
       <div class="intro">
@@ -58,7 +78,7 @@ const servers = [
       <div class="intro">
         <h2>Fewer trips, less work</h2>
         <p>A page of 100 rows is one trip to the server. So is a list of 50,000, with its commit.</p>
-        <p>The table compares it with <code>oracle-rs</code>, which it started from.</p>
+        <p>The table compares it with Oracle’s own <code>oracledb</code>, and with <code>oracle-rs</code>, which it started from.</p>
         <p><a href={url('performance/')}>All measurements</a></p>
       </div>
       <Compared names={['One row by key', '100 rows of numbers', '50 rows with a CLOB of 2 KB', 'Insert and commit one row', '100,000 rows']} />
@@ -112,6 +132,7 @@ const servers = [
   .facts td { color: var(--muted); }
   .facts code { font-size: 0.86em; color: var(--text); }
   .facts .bad { color: var(--accent); }
+  .own th, .own td { font-weight: 600; color: var(--text); }
   .facts code { overflow-wrap: anywhere; }
   @media (max-width: 620px) { .values th, .values td { padding-right: 12px; font-size: 0.92rem; } .values th { width: 36%; } }
   @media (max-width: 940px) {

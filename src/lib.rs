@@ -95,5 +95,6 @@ mod guides {
         "docs/plsql.md" PlSql
         "docs/connections.md" Connections
         "docs/errors.md" Errors
+        "docs/old-servers.md" OldServers
     }
 }

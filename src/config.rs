@@ -190,14 +190,22 @@ impl Config {
         let (rest, options) = rest.split_once('?').unwrap_or((rest, ""));
         let (login, address) = rest.rsplit_once('@').unwrap_or(("", rest));
         let (user, password) = login.split_once(':').unwrap_or((login, ""));
-        let (host, service) = address.split_once('/').ok_or_else(|| bad("needs a service"))?;
-        let address = format!("{host}/{}", decode(service)?);
+        let (host, service) = address.split_once('/').unwrap_or((address, ""));
+        let has_sid = options.split('&').any(|option| option.starts_with("sid="));
+        let service = match service {
+            // The option comes in its place below.
+            "" if has_sid => "SID".to_owned(),
+            "" => return Err(bad("needs a service")),
+            service => decode(service)?,
+        };
+        let address = format!("{host}/{service}");
         let config: Config = address.parse()?;
         let mut config = config.credentials(decode(user)?, decode(password)?);
         for option in options.split('&').filter(|option| !option.is_empty()) {
             let (name, value) = option.split_once('=').unwrap_or((option, ""));
             let value = decode(value)?;
             match (name, &*value) {
+                ("sid", "") => return Err(bad("has an empty SID")),
                 ("sid", _) => config.service = ServiceMethod::Sid(value),
                 ("connect_timeout", _) => {
                     let seconds =
@@ -295,9 +303,19 @@ mod tests {
         assert_eq!((&*config.host, config.port), ("db", 1522));
         assert_eq!((&*config.username, &*config.password), ("me", "p@ss/wörd"));
         assert_eq!(config.connect_timeout, Duration::from_secs(3));
-        let config = parse("oracle://me:a@[::1]/x?sid=ORCL&tls=false").unwrap();
-        assert_eq!(config.service, ServiceMethod::Sid("ORCL".to_owned()));
-        for bad in ["me:secret@db", "me:secret%4@db/x", "me:secret@db/x?tls=maybe", "a:secret@/x"] {
+        for text in
+            ["me:a@[::1]/x?sid=ORCL&tls=false", "me:a@old/?sid=ORCL", "me:a@old:1522?sid=ORCL"]
+        {
+            let config = parse(&format!("oracle://{text}")).unwrap();
+            assert_eq!(config.service, ServiceMethod::Sid("ORCL".to_owned()), "{text}");
+        }
+        for bad in [
+            "me:secret@db",
+            "me:secret%4@db/x",
+            "me:secret@db/x?tls=maybe",
+            "a:secret@/x",
+            "a:secret@/?sid=x",
+        ] {
             let error = parse(&format!("oracle://{bad}")).unwrap_err().to_string();
             assert!(!error.contains("secret"), "{error}");
         }

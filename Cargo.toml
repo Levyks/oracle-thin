@@ -1,6 +1,6 @@
 [package]
 name = "oracle-thin"
-description = "An async driver for Oracle databases in Rust, without Oracle's client libraries"
+description = "An async driver for Oracle databases from 11g to 23, without Oracle's client libraries"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"

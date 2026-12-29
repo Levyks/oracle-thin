@@ -437,6 +437,42 @@ fn hostile_answers() {
     }
 }
 
+/// The answers to the start of a login, when all of it was sent at once.
+#[test]
+fn fast_logins() {
+    use crate::handshake::FastAnswer;
+    use crate::wire::Response as _;
+
+    let mut pairs = crate::buffer::Output::default();
+    pairs.raw(&[8, 1, 2]);
+    pairs.pair("AUTH_SESSKEY", "00FF", 0);
+    pairs.pair("AUTH_VFR_DATA", "AB", 0x4815);
+    pairs.raw(&[9, 0, 0]);
+    let data = [recorded("23", "protocol"), recorded("23", "types"), &pairs.data].concat();
+    let read = |pieces: &[&[u8]]| -> Result<Vec<(String, String, u32)>> {
+        let (mut input, mut answer) = (Input::default(), FastAnswer::Protocol);
+        for (i, piece) in pieces.iter().enumerate() {
+            input.extend(piece);
+            match answer.read(&mut input) {
+                Err(Error::Incomplete) if i + 1 < pieces.len() => input.back(),
+                result => result?,
+            }
+        }
+        let FastAnswer::LogIn(_, reply) = answer else { panic!("it isn't at the end") };
+        Ok(reply.pairs)
+    };
+    let expected = read(&[&data]).unwrap();
+    assert_eq!(expected[1], ("AUTH_VFR_DATA".to_owned(), "AB".to_owned(), 0x4815));
+    for at in 1..data.len() {
+        let (a, b) = data.split_at(at);
+        assert_eq!(read(&[a, b]).unwrap(), expected, "cut at {at}");
+    }
+    let mut random = Random(10);
+    for _ in 0..2000 {
+        let _ = read(&[&random.change(&data)]);
+    }
+}
+
 #[test]
 fn hostile_logins() {
     let mut random = Random(8);

@@ -9,7 +9,7 @@ Write characters that mean something in a URL like `%40` for `@`. These can foll
 | Option | |
 | --- | --- |
 | `connect_timeout=5` | how many seconds connecting may take. 10 unless set |
-| `sid=ORCL` | the older name of a database, in place of the service |
+| `sid=ORCL` | the older name of a database, in place of the service, as in `oracle://user:password@host/?sid=ORCL` |
 | `tls=true` | encrypts, and trusts the public authorities |
 | `tls_certificates=ca.pem` | encrypts, and trusts the ones in this file |
 

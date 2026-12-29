@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 cpu-time = "1"
 oracle-rs = "=0.1.7"
+oracledb = "=26.0.0-beta.7"
 oracle-thin = { path = ".." }
 tokio = { version = "1", features = ["macros", "rt"] }
 
