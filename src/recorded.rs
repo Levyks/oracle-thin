@@ -18,7 +18,7 @@ use crate::value::{ColumnInfo, OracleType, Row, Value};
 use crate::wire::Response;
 use crate::{Config, Connection, crypto, oson};
 
-const VERSIONS: [&str; 3] = ["11", "21", "23"];
+const VERSIONS: [&str; 4] = ["11", "19", "21", "23"];
 
 fn folder() -> PathBuf {
     [env!("CARGO_MANIFEST_DIR"), "tests", "recorded"].iter().collect()
@@ -75,7 +75,7 @@ async fn proxy(server: String, answers: Arc<Mutex<Vec<Vec<u8>>>>) -> u16 {
 
 /// `JSON` is a type of its own since 21, and a text before.
 fn table(version: &str) -> String {
-    let json = if version == "11" { "CLOB" } else { "JSON" };
+    let json = if matches!(version, "11" | "19") { "CLOB" } else { "JSON" };
     format!(
         "CREATE TABLE thin_recorded (id NUMBER, text VARCHAR2(4000), c CLOB, b BLOB, j {json}, l LONG)
          TABLESPACE users"
@@ -477,7 +477,7 @@ fn fast_logins() {
 fn hostile_logins() {
     let mut random = Random(8);
     for _ in 0..5000 {
-        let version = VERSIONS[random.next(3)];
+        let version = VERSIONS[random.next(4)];
         for (name, reads) in [
             ("protocol", (|input| handshake::protocol(input).map(drop)) as fn(&mut Input) -> _),
             ("types", handshake::data_types),

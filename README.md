@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
 }
 ```
 
-**It is experimental.** It is tested on Oracle 11g, 21 and 23, and on the last two again in the older protocol that version 19 speaks. Nobody has tried it on a real server of version 19 yet.
+**It is experimental.** All of its tests run on Oracle 11g, 19c, 21c and 23ai, but it is new, so test it with your own data before you depend on it.
 
 **[Guides, and how it compares](https://levyks.github.io/oracle-thin/)** · [API](https://docs.rs/oracle-thin)
 
@@ -48,12 +48,12 @@ Next to `oracledb` 26.0.0-beta.7, which is Oracle's own, and `oracle-rs` 0.1.7, 
 
 | | oracle-thin | oracledb | oracle-rs |
 | --- | --- | --- | --- |
-| One row by key | 511 µs | 498 µs | 570 µs |
-| 100 rows of numbers | 567 µs | 636 µs | 779 µs |
-| 50 rows with a CLOB of 2 KB | 1.4 ms | 1.6 ms | 27.5 ms |
-| Insert and commit one row | 8.1 ms | 8.1 ms | 8.1 ms |
-| 20,000 rows of longer texts | 71.2 ms | 103.7 ms | fails |
-| 100,000 rows | 56.1 ms | 147.5 ms | stops after 100 |
+| One row by key | 449 µs | 441 µs | 480 µs |
+| 100 rows of numbers | 518 µs | 564 µs | 698 µs |
+| 50 rows with a CLOB of 2 KB | 1.3 ms | 1.3 ms | 26.0 ms |
+| Insert and commit one row | 1.8 ms | 2.2 ms | 2.3 ms |
+| 20,000 rows of longer texts | 62.3 ms | 84.2 ms | fails |
+| 100,000 rows | 45.4 ms | 124.2 ms | stops after 100 |
 
 [How it was measured](https://levyks.github.io/oracle-thin/performance/). `cargo run --release` in `bench` repeats it.
 
@@ -66,7 +66,7 @@ docker run -d -e ORACLE_PASSWORD=secret -p 1521:1521 gvenzl/oracle-free:23-slim-
 ORACLE_THIN_URL=oracle://system:secret@127.0.0.1:1521/FREEPDB1 cargo test --all-features
 ```
 
-With `ORACLE_THIN_FIELD_VERSION=12` as well, they speak as a driver for version 19 does. They also compile the examples in this file and in `docs`, and run those of the website, which is in `site`.
+With `ORACLE_THIN_FIELD_VERSION=12` as well, they speak as a driver for version 19 does. The servers of versions 11, 21 and 23 are in the workflow; for 19c, Oracle's own image needs an account. They also compile the examples in this file and in `docs`, and run those of the website, which is in `site`.
 
 ## Where it comes from
 

@@ -12,6 +12,10 @@ const file = (path: string) => `https://github.com/Levyks/oracle-thin/blob/main/
     <div class="numbers"><Compared allocations /></div>
     <p class="under">Median time of a call, with the server's part in it. Allocations are how often the driver and the calling program asked for memory in it.</p>
 
+    <h2>What it says</h2>
+    <p>Next to Oracle’s own driver, a small call takes about the same, and 100,000 rows are here in less than half the time. Oracle’s is a little quicker for a single row and for 200 rows with a CLOB.</p>
+    <p>Speed alone is no reason to choose between them. <a href={url('guides/which-driver/')}>Which driver?</a> has the better ones.</p>
+
     <h2>Where the time goes</h2>
     <p>Most of a small call is waiting for the server, so what counts is how often you wait. A query and its first 128 rows are one trip. Each further trip of a large result brings more rows than the one before, up to about a megabyte.</p>
     <p><a href={url('guides/writing/#save-in-the-same-trip')}><code>execute_and_commit</code></a> saves the trip that a commit needs, and a <a href={url('guides/writing/#lists')}>list</a> is one trip, whatever its length. <a href={url('guides/connections/#settings')}><code>inline_lobs</code></a> brings each CLOB with its row, where every other one needs a trip of its own.</p>

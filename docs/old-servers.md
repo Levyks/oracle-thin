@@ -17,7 +17,7 @@ If the database only has a SID, write `oracle://me:secret@old-server/?sid=ORCL`.
 
 ## What works
 
-Everything in these guides, as long as the server has it: lists, `RETURNING`, blocks with `OUT` and `IN OUT` parameters, cursors, `CLOB` and `BLOB` of any size, named parameters, pools, and stopping calls. All tests of the driver run on 11.2 as they do on 23. Only what 11g doesn't have is left out of them.
+Everything in these guides, as long as the server has it: lists, `RETURNING`, blocks with `OUT` and `IN OUT` parameters, cursors, `CLOB` and `BLOB` of any size, named parameters, pools, and stopping calls. All tests of the driver run on 11.2 as they do on 19c and 23ai. Only what 11g doesn't have is left out of them.
 
 One program can use old and new servers at the same time.
 

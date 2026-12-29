@@ -1,6 +1,6 @@
 # Known limits
 
-**It is experimental.** Test it with your own data before you depend on it. It is tested on Oracle 11g, 21 and 23. Nobody has tried it on a real server of version 12 to 19 yet, and it doesn't work before 11.
+**It is experimental.** Test it with your own data before you depend on it. It is tested on Oracle 11g, 19c, 21c and 23ai. Nobody has tried it on version 12 or 18 yet, and it doesn't work before 11.
 
 ## Not there
 

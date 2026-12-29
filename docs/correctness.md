@@ -17,9 +17,9 @@ A driver that is wrong is worse than one that fails. So this one gives you the v
 
 ## How it is checked
 
-**On real servers.** Every test that needs a database runs on Oracle 11g, 21 and 23, and on the last two again in the protocol that a driver from the time of Oracle 19 speaks. Only what a server doesn't have is left out, such as the `JSON` type before 21. They cover each type at the edges of what it can hold, values of every length around the limits where the protocol changes, cursors, batches, cancelled calls and broken connections.
+**On real servers.** Every test that needs a database runs on Oracle 11g, 19c, 21c and 23ai, and on the last two again in the protocol that a driver from the time of Oracle 19 speaks. Only what a server doesn't have is left out, such as the `JSON` type before 21. They cover each type at the edges of what it can hold, values of every length around the limits where the protocol changes, cursors, batches, cancelled calls and broken connections.
 
-**With packets that end anywhere.** An answer can be cut into packets at any byte. Recorded answers of all three servers are read cut at every single position, and in tiny pieces, and have to give the same.
+**With packets that end anywhere.** An answer can be cut into packets at any byte. Recorded answers of all four servers are read cut at every single position, and in tiny pieces, and have to give the same.
 
 **With damaged answers.** Tens of thousands of answers with changed, missing and repeated bytes are read. Each has to end quickly, with a result or an error. None may crash the program or make it wait.
 
@@ -29,6 +29,6 @@ The driver has no `unsafe` code, and the compiler refuses to add some.
 
 ## What isn't checked
 
-- A real server of version 12 to 19. The protocol of 19 is tested, but its server isn't.
+- Versions 12 and 18, which speak what 11g and 19c do, or something in between.
 - Clusters, and servers on systems other than Linux.
 - Character sets of the database other than AL32UTF8. The server converts them, but no test does.
