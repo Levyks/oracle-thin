@@ -396,6 +396,10 @@ mod tests {
         assert_eq!(large.to_string(), format!("1{}", "0".repeat(125)));
         assert_eq!(large.to_f64(), 1e125);
         assert_eq!("1e-130".parse::<Number>().unwrap().to_f64(), 1e-130);
+        // What Oracle can't hold, which would arrive there as something else.
+        for text in ["1e-131", "-1e-131", "1e-200", "1e126", &format!("3.{}", "3".repeat(39))] {
+            assert!(text.parse::<Number>().is_err(), "{text}");
+        }
         assert_eq!("-12.50".parse::<Number>().unwrap().to_string(), "-12.5");
         assert_eq!("000.0".parse::<Number>().unwrap(), Number::from(0));
         for number in [0, 1, -1, 100, 10_000, i64::MAX, i64::MIN] {

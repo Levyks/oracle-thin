@@ -707,3 +707,27 @@ async fn json() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn unusual_calls() {
+    with_table(connect().await, "id NUMBER, name VARCHAR2(9)", async |connection, table| {
+        // The shorter way to write `RETURNING`.
+        let insert = format!("INSERT INTO {table} VALUES (1, 'a') RETURN id INTO :1");
+        let result = connection.execute(&insert, (Value::out(OracleType::Number),)).await.unwrap();
+        assert_eq!(result.returned::<i64>(0).unwrap(), [1]);
+
+        let nothing: [(i64, &str); 0] = [];
+        let insert = format!("INSERT INTO {table} VALUES (:1, :2)");
+        assert!(connection.execute_batch(&insert, nothing).await.is_err());
+
+        // A colon that isn't the start of a parameter.
+        if connection.server_version()[0] >= 19 {
+            let sql = format!(
+                "SELECT JSON_OBJECT('id':id, name : name, 'given' : :1, 'more'::2) FROM {table}"
+            );
+            let json: String = connection.query_one(&sql, (5, "b")).await.unwrap().get(0).unwrap();
+            assert_eq!(json, r#"{"id":1,"a":"a","given":5,"more":"b"}"#);
+        }
+    })
+    .await;
+}

@@ -20,7 +20,7 @@ pub enum StatementKind {
 impl StatementKind {
     /// What the first word of a statement says, after comments and parentheses.
     pub fn of(sql: &str) -> Self {
-        match (Words { rest: sql, last: ' ', depth: 0 }).next() {
+        match (Words { rest: sql, last: ' ', depth: 0, quoted: false }).next() {
             Some(Token::Word(word)) => kind(word),
             // A label comes before a block.
             Some(Token::Other('<')) => StatementKind::PlSql,
@@ -46,7 +46,7 @@ pub struct Parsed {
 /// `:1` is the first parameter and `:2` the second. Names count in the order they first
 /// appear.
 pub fn parse(sql: &str) -> Parsed {
-    let mut words = Words { rest: sql, last: ' ', depth: 0 };
+    let mut words = Words { rest: sql, last: ' ', depth: 0, quoted: false };
     let kind = StatementKind::of(sql);
     // Each name, and how many came before it.
     let mut names: HashMap<String, usize> = HashMap::new();
@@ -118,6 +118,8 @@ struct Words<'a> {
     last: char,
     /// How many parentheses are open.
     depth: usize,
+    /// Whether a text or a quoted name was the last thing, apart from spaces and comments.
+    quoted: bool,
 }
 
 fn is_word(c: char) -> bool {
@@ -146,12 +148,26 @@ impl<'a> Iterator for Words<'a> {
         loop {
             let first = self.rest.chars().next()?;
             let second = self.rest[first.len_utf8()..].chars().next();
+            let quoted = std::mem::take(&mut self.quoted);
             match (first, second) {
-                ('-', Some('-')) => self.skip_past(2, "\n"),
-                ('/', Some('*')) => self.skip_past(2, "*/"),
+                ('-', Some('-')) => {
+                    self.skip_past(2, "\n");
+                    self.quoted = quoted;
+                }
+                ('/', Some('*')) => {
+                    self.skip_past(2, "*/");
+                    self.quoted = quoted;
+                }
                 ('\'' | '"', _) => {
                     let mark = if first == '"' { "\"" } else { "'" };
                     self.skip_past(1, mark);
+                    self.quoted = true;
+                }
+                // `JSON_OBJECT('id':id, 'name'::name)`, where only the last one is a parameter.
+                (':', _) if quoted => {
+                    self.cut(1);
+                    self.last = ' ';
+                    return Some(Token::Other(':'));
                 }
                 (':', Some('"')) => {
                     let end = self.rest[2..].find('"').map_or(self.rest.len(), |at| at + 3);
@@ -178,12 +194,14 @@ impl<'a> Iterator for Words<'a> {
                             other => other,
                         };
                         self.skip_past(1 + mark.len_utf8(), &format!("{close}'"));
+                        self.quoted = true;
                         continue;
                     }
                     return Some(Token::Word(word));
                 }
                 (c, _) => {
                     self.cut(c.len_utf8());
+                    self.quoted = quoted && c.is_whitespace();
                     match c {
                         '(' => self.depth += 1,
                         ')' => self.depth = self.depth.saturating_sub(1),
@@ -232,6 +250,8 @@ mod tests {
         assert_eq!(binds("create trigger a before insert on b begin :new.x := 1; end;").1, 0);
         assert_eq!(binds("select 'é' || :é from dual"), (vec![0], 1));
         assert_eq!(binds("select 'open :1"), (vec![], 0));
+        let json = "select json_object('a':a, 'b' /* : */ :b, \"c\":c, 'd' : :d, 'e'::e, q'[f]':f)";
+        assert_eq!(binds(json), (vec![0, 1], 2));
     }
 
     #[test]
