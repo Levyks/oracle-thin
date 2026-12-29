@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/Levyks/oracle-thin"
 keywords = ["oracle", "database", "driver", "async", "tns"]
 categories = ["database", "asynchronous"]
-include = ["src/**", "examples/**", "README.md", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["/src/**", "/examples/**", "/README.md", "/NOTICE", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [features]
 default = ["tls"]

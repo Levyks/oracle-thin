@@ -27,29 +27,48 @@ jobs:
       - run: cargo +1.90 check --all-features
 
   server:
-    name: Oracle ${{ matrix.oracle }}, speaking as version ${{ matrix.speaks }}
+    name: Oracle ${{ matrix.oracle }}${{ matrix.speaks && ', speaking as version 19' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        oracle: [21, 23]
-        speaks: [19, 23]
         include:
-          - { oracle: 21, image: "gvenzl/oracle-xe:21-slim-faststart", service: XEPDB1 }
-          - { oracle: 23, image: "gvenzl/oracle-free:23-slim-faststart", service: FREEPDB1 }
-          - { speaks: 19, field_version: 12 }
-          - { speaks: 23, field_version: 24 }
+          - oracle: 23
+            image: gvenzl/oracle-free:23-slim-faststart
+            url: oracle://system:throwaway@127.0.0.1:1521/FREEPDB1
+          - oracle: 23
+            image: gvenzl/oracle-free:23-slim-faststart
+            url: oracle://system:throwaway@127.0.0.1:1521/FREEPDB1
+            speaks: 12
+          - oracle: 21
+            image: gvenzl/oracle-xe:21-slim-faststart
+            url: oracle://system:throwaway@127.0.0.1:1521/XEPDB1
+          - oracle: 21
+            image: gvenzl/oracle-xe:21-slim-faststart
+            url: oracle://system:throwaway@127.0.0.1:1521/XEPDB1
+            speaks: 12
+          # This image has its own password.
+          - oracle: 11
+            image: oracleinanutshell/oracle-xe-11g
+            url: oracle://system:oracle@127.0.0.1:1521/XE
     services:
       oracle:
         image: ${{ matrix.image }}
         env:
           ORACLE_PASSWORD: throwaway
         ports: ["1521:1521"]
-        options: >-
-          --health-cmd healthcheck.sh --health-interval 10s --health-timeout 5s --health-retries 30
+        options: --shm-size 1g
     env:
-      ORACLE_THIN_URL: oracle://system:throwaway@127.0.0.1:1521/${{ matrix.service }}
-      ORACLE_THIN_FIELD_VERSION: ${{ matrix.field_version }}
+      ORACLE_THIN_URL: ${{ matrix.url }}
+      ORACLE_THIN_FIELD_VERSION: ${{ matrix.speaks || 24 }}
     steps:
       - uses: actions/checkout@v4
+      - run: cargo build --example tour
+      - name: Wait for the server
+        run: |
+          for i in $(seq 60); do
+            cargo run -q --example tour -- "$ORACLE_THIN_URL" && exit 0
+            sleep 5
+          done
+          exit 1
       - run: cargo test --all-features -- --test-threads=4

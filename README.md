@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
 }
 ```
 
-**It is experimental.** It is tested on Oracle 21 and 23, and on both of them in the older protocol that version 19 speaks. Nobody has tried it on a real server of version 19 yet. The protocol it needs exists since 12.1.
+**It is experimental.** It is tested on Oracle 11g, 21 and 23, and on the last two again in the older protocol that version 19 speaks. Nobody has tried it on a real server of version 19 yet.
 
 **[Guides, and how it compares](https://levyks.github.io/oracle-thin/)** · [API](https://docs.rs/oracle-thin)
 
@@ -31,6 +31,7 @@ async fn main() -> Result<()> {
 - **[Lists](docs/writing.md#lists)** of any length in one trip to the server, with the commit in the same one if you like.
 - **[PL/SQL](docs/plsql.md)**: `OUT` and `IN OUT` parameters, `REF CURSOR`, `RETURNING … INTO`.
 - **[Large values](docs/values.md#clob-and-blob)**: `CLOB`, `BLOB`, `LONG` and `JSON`.
+- **Servers from 11g to 23**, each in its own protocol.
 - **[Connections](docs/connections.md)**: a pool, TLS, and calls that can be cancelled without losing the connection.
 
 | Feature | Adds |
@@ -45,7 +46,14 @@ It doesn't do wallets, object types, `VECTOR` and scrollable cursors. [Known lim
 
 Next to `oracle-rs` 0.1.7, on Oracle 23 in a container on the same machine:
 
-SPEED
+| | oracle-thin | oracle-rs |
+| --- | --- | --- |
+| One row by key | 451 µs | 484 µs |
+| 100 rows of numbers | 521 µs | 709 µs |
+| 50 rows with a CLOB of 2 KB | 1.3 ms | 26.2 ms |
+| Insert and commit one row | 5.1 ms | 5.6 ms |
+| Insert and commit 1,000 rows | 5.4 ms | fails |
+| 100,000 rows | 48.2 ms | stops after 100 |
 
 [How it was measured](https://levyks.github.io/oracle-thin/performance/). `cargo run --release` in `bench` repeats it.
 
@@ -62,6 +70,6 @@ With `ORACLE_THIN_FIELD_VERSION=12` as well, they speak as a driver for version 
 
 ## Where it comes from
 
-It started as [`oracle-rs`](https://github.com/stiang/oracle-rs) by Stian Grytøyr, and was made for [Queria](https://github.com/Levyks/queria). The part that speaks to the server was written anew. `NOTICE` says what comes from python-oracledb and OracleNIO.
+It started as [`oracle-rs`](https://github.com/stiang/oracle-rs) by Stian Grytøyr, and was made for [Queria](https://github.com/Levyks/queria). The part that speaks to the server was written anew. `NOTICE` says what comes from python-oracledb and OracleNIO, and what was learned from go-ora.
 
 It is licensed under either MIT or Apache 2.0, as `oracle-rs` is. Oracle is a trademark of Oracle Corporation, which has nothing to do with this project.

@@ -18,7 +18,8 @@
 //! [`Config`] has the settings of a connection, [`Params`] tells how to give parameters, and
 //! [`Row::get`] reads what came back as any type that is [`FromValue`].
 //!
-//! It is tested with Oracle 21 and 23. The protocol it speaks exists since 12.1.
+//! It is tested with Oracle 11.2, 21 and 23. What can be sent and read depends on the server, and
+//! [`Connection::server_version`] tells which one it is.
 //!
 //! # Features
 //!

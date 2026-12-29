@@ -5,7 +5,7 @@
 | `i32`, `i64`, `u32`, `u64` and smaller | `NUMBER` | a `NUMBER` that is whole and fits. Also `i128` |
 | `f64`, `f32` | `BINARY_DOUBLE` | `BINARY_DOUBLE`, `BINARY_FLOAT` or `NUMBER`, only as `f64` |
 | `Number` | `NUMBER` | `NUMBER` |
-| `bool` | `BOOLEAN`, since Oracle 23 | `BOOLEAN`, or a `NUMBER` that is 0 or 1 |
+| `bool` | `BOOLEAN`: since Oracle 23, or 12.1 in blocks | `BOOLEAN`, or a `NUMBER` that is 0 or 1 |
 | `&str`, `String`, `char` | `VARCHAR2` | text of any kind, `ROWID` and `JSON`, as `String` |
 | `&[u8]`, `Vec<u8>` | `RAW` | `RAW` and `LONG RAW`, as `Vec<u8>` |
 | `DateTime` | `TIMESTAMP`, with a time zone if it has one | `DATE` and every `TIMESTAMP` |
@@ -56,7 +56,7 @@ For a column that is a `DATE`, send a `Value::Date` or a `NaiveDate`. If you com
 
 Oracle doesn't tell an empty text from NULL. Whatever you store as `""` comes back as `None`.
 
-A text that isn't sent as a `Lob` can have 32,767 bytes for a block, and as many as the column allows for an `INSERT` or `UPDATE`.
+A text that isn't sent as a `Lob` can have 32,767 bytes for a block, and as many as the column allows for an `INSERT` or `UPDATE`. Elsewhere in SQL the limit of the server counts, which is often 4000 bytes.
 
 ## CLOB and BLOB
 

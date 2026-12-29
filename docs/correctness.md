@@ -12,13 +12,14 @@ A driver that is wrong is worse than one that fails. So this one gives you the v
 - **The right server.** While logging in, the server has to prove that it knows the password too. One that doesn't is refused.
 - **Nothing half known.** If a statement worked but its result can't be read, the connection is closed, so that the change isn't saved without you knowing. Only `execute_and_commit` can't take it back, and its error says so.
 - **Statements are closed.** A server allows 300 open ones by default. This driver closes what nobody uses any more, also after errors and cancelled calls.
+- **Lists that fail.** You are told how many rows worked before the one that failed. Oracle 11g gives a wrong number for this in some cases, which the driver corrects.
 - **Tables may change.** If the columns of a table become others while a statement is kept open, it is parsed again, and isn't read with the old types.
 
 ## How it is checked
 
-**On real servers.** Every test that needs a database runs on Oracle 21 and on Oracle 23, and on both again in the protocol that a driver from the time of Oracle 19 speaks. Only the test for the `JSON` type is left out there, as that is newer. They cover each type at the edges of what it can hold, values of every length around the limits where the protocol changes, cursors, batches, cancelled calls and broken connections.
+**On real servers.** Every test that needs a database runs on Oracle 11g, 21 and 23, and on the last two again in the protocol that a driver from the time of Oracle 19 speaks. Only what a server doesn't have is left out, such as the `JSON` type before 21. They cover each type at the edges of what it can hold, values of every length around the limits where the protocol changes, cursors, batches, cancelled calls and broken connections.
 
-**With packets that end anywhere.** An answer can be cut into packets at any byte. Recorded answers of both servers are read cut at every single position, and in tiny pieces, and have to give the same.
+**With packets that end anywhere.** An answer can be cut into packets at any byte. Recorded answers of all three servers are read cut at every single position, and in tiny pieces, and have to give the same.
 
 **With damaged answers.** Tens of thousands of answers with changed, missing and repeated bytes are read. Each has to end quickly, with a result or an error. None may crash the program or make it wait.
 
@@ -28,6 +29,6 @@ The driver has no `unsafe` code, and the compiler refuses to add some.
 
 ## What isn't checked
 
-- A real server of version 19 or 12. The protocol of 19 is tested, but its server isn't.
+- A real server of version 12 to 19. The protocol of 19 is tested, but its server isn't.
 - Clusters, and servers on systems other than Linux.
 - Character sets of the database other than AL32UTF8. The server converts them, but no test does.

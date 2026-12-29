@@ -1,6 +1,6 @@
 # Known limits
 
-**It is experimental.** Test it with your own data before you depend on it. Nobody has tried it on a real server of version 19 yet, and it doesn't work before 12.1.
+**It is experimental.** Test it with your own data before you depend on it. It is tested on Oracle 11g, 21 and 23. Nobody has tried it on a real server of version 12 to 19 yet, and it doesn't work before 11.
 
 ## Not there
 
@@ -14,6 +14,18 @@
 - Reading or writing a part of a LOB.
 - Changing a password while logging in, and proxy users.
 - Notifications about changes, and queues.
+
+## What older servers can't do
+
+`connection.server_version()` tells which one it is.
+
+| Since | |
+| --- | --- |
+| 12.1 | `BOOLEAN` as a parameter of a block, `FETCH FIRST`, identity columns, `IS JSON` |
+| 21 | the type `JSON`. Before, it is a text |
+| 23 | `BOOLEAN` in SQL and in tables |
+
+In SQL, a text can have 4000 bytes, or 32,767 if the server is set up for it, which 11g can't be. A longer one works for a `CLOB` or `LONG` column of an `INSERT` or `UPDATE`, and as a `Lob` everywhere.
 
 ## Good to know
 

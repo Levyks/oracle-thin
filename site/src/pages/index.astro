@@ -21,7 +21,8 @@ const servers = [
   ['Oracle 23', 'All tests, in its own protocol and in that of version 19'],
   ['Oracle 21', 'The same'],
   ['Oracle 19', 'Its protocol is tested. Nobody has tried a real server yet'],
-  ['Oracle 12.1 and 18', 'Should work, but nothing is tested'],
+  ['Oracle 12.1 to 18', 'Should work, but nothing is tested'],
+  ['Oracle 11.2', 'All tests, except for what it doesn’t have yet'],
 ];
 ---
 <Base title="oracle-thin">
@@ -29,7 +30,7 @@ const servers = [
     <header>
       <h1>Oracle from Rust,<br />with nothing to install</h1>
       <div>
-        <p>oracle-thin is an async driver that speaks Oracle’s protocol itself. It needs none of Oracle’s client libraries, returns every row and every digit, and runs on tokio.</p>
+        <p>oracle-thin is an async driver that speaks Oracle’s protocol itself. It needs none of Oracle’s client libraries, returns every row and every digit, and works with servers from 11g to 23.</p>
         <div class="go">
           <a class="button primary" href={url('guides/getting-started/')}>Get started</a>
           <Install />

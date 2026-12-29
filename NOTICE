@@ -15,3 +15,7 @@ either license.
 The constants of oracle-rs also come from OracleNIO
 (https://github.com/lovetodream/oracle-nio), Copyright (c) 2023 Timo Zacherl,
 licensed under the Apache License 2.0.
+
+How version 11 of the server differs was learned from go-ora
+(https://github.com/sijms/go-ora), Copyright (c) 2020 Samy Sultan, licensed
+under the MIT license. No code was copied.
