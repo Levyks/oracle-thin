@@ -8,10 +8,11 @@ use tokio::net::TcpStream;
 use crate::buffer::{Input, Output, text};
 use crate::capabilities::{Capabilities, FIELD_VERSION};
 use crate::config::Config;
-use crate::crypto::{Answer, Challenge};
+use crate::crypto::{Answer, Challenge, Keys};
 use crate::error::{Error, Result};
 use crate::reply::{Asked, Reply, message};
 use crate::request::{UTF8, call, function};
+use crate::session::{Privilege, Session};
 use crate::types;
 use crate::wire::{Packet, Response, Wire, packet};
 
@@ -313,7 +314,7 @@ impl Response for FastAnswer {
 }
 
 /// Does [`negotiate`] and the first step of the login in one trip, which servers can since 23.
-async fn start_fast(wire: &mut Wire, user: &str, pairs: Pairs<'_>) -> Result<Started> {
+async fn start_fast(wire: &mut Wire, how: How, user: &str, pairs: Pairs<'_>) -> Result<Started> {
     /// The version that the login speaks as long as the server didn't say its own.
     const UNTIL_KNOWN: u8 = 13;
     const VERSION: u8 = 1;
@@ -328,7 +329,7 @@ async fn start_fast(wire: &mut Wire, user: &str, pairs: Pairs<'_>) -> Result<Sta
     out.u8(UNTIL_KNOWN);
     data_types_message(&mut out, &caps);
     let caps = caps.at_most(UNTIL_KNOWN);
-    log_in_message(&mut out, &caps, function::LOG_IN_START, user, pairs);
+    log_in_message(&mut out, &caps, how, user, pairs);
     wire.send(&out.data).await?;
     let mut answer = FastAnswer::Protocol;
     wire.receive(&mut answer).await?;
@@ -349,16 +350,25 @@ fn user(name: &str) -> String {
 /// Names and values with flags.
 type Pairs<'a> = &'a [(&'a str, &'a str, u32)];
 /// What the server can do, and what it answered to the first step of the login.
-type Started = (Capabilities, Vec<(String, String, u32)>);
+type Started = (Capabilities, Reply);
 
-/// Writes one of the two messages for logging in.
-fn log_in_message(out: &mut Output, caps: &Capabilities, code: u8, user: &str, pairs: Pairs<'_>) {
-    const LOG_ON: u32 = 0x1;
-    const WITH_PASSWORD: u32 = 0x100;
-    let last = code == function::LOG_IN;
-    call(out, caps, code, if last { 2 } else { 1 });
+/// Which message about logging in it is.
+#[derive(Clone, Copy)]
+struct How {
+    function: u8,
+    sequence: u8,
+    flags: u32,
+}
+
+const LOG_ON: u32 = 0x1;
+const CHANGE_PASSWORD: u32 = 0x2;
+const WITH_PASSWORD: u32 = 0x100;
+
+/// Writes one of the messages for logging in.
+fn log_in_message(out: &mut Output, caps: &Capabilities, how: How, user: &str, pairs: Pairs<'_>) {
+    call(out, caps, how.function, how.sequence);
     out.pointer(user.len());
-    out.number(if last { LOG_ON | WITH_PASSWORD } else { LOG_ON });
+    out.number(how.flags);
     out.pointer(pairs.len());
     out.raw(&[1, 1]);
     out.bytes(user.as_bytes());
@@ -369,28 +379,24 @@ fn log_in_message(out: &mut Output, caps: &Capabilities, code: u8, user: &str, p
 async fn log_in_step(
     wire: &mut Wire,
     caps: Capabilities,
-    code: u8,
+    how: How,
     user: &str,
     pairs: Pairs<'_>,
-) -> Result<Vec<(String, String, u32)>> {
+) -> Result<Reply> {
     let mut out = Output { small_chunks: !caps.large_chunks, ..Output::default() };
-    log_in_message(&mut out, &caps, code, user, pairs);
+    log_in_message(&mut out, &caps, how, user, pairs);
     wire.send(&out.data).await?;
     let mut reply = Reply::new(caps, Asked::LogIn, [].into());
     wire.receive(&mut reply).await?;
     answered(reply)
 }
 
-fn answered(reply: Reply) -> Result<Vec<(String, String, u32)>> {
-    reply.end.error.map_or(Ok(reply.pairs), |e| Err(Error::Oracle(e)))
+fn answered(mut reply: Reply) -> Result<Reply> {
+    reply.end.error.take().map_or(Ok(reply), |e| Err(Error::Oracle(e)))
 }
 
 /// `known` is what the server can do, if it was asked already. Returns that, and its version.
-async fn log_in(
-    wire: &mut Wire,
-    known: Option<Capabilities>,
-    config: &Config,
-) -> Result<(Capabilities, [u8; 5])> {
+async fn log_in(wire: &mut Wire, known: Option<Capabilities>, config: &Config) -> Result<LoggedIn> {
     let user = user(&config.username);
     if user.is_empty() {
         return Err(Error::Config("the connection needs a user".to_owned()));
@@ -409,12 +415,14 @@ async fn log_in(
         ("AUTH_PID", &process, 0),
         ("AUTH_SID", &variable(&["USER", "USERNAME"]), 0),
     ];
+    let right = config.privilege.map_or(0, Privilege::flag);
+    let start = How { function: function::LOG_IN_START, sequence: 1, flags: LOG_ON | right };
     let (caps, first) = match known {
-        None => start_fast(wire, &user, &about).await?,
-        Some(caps) => (caps, log_in_step(wire, caps, function::LOG_IN_START, &user, &about).await?),
+        None => start_fast(wire, start, &user, &about).await?,
+        Some(caps) => (caps, log_in_step(wire, caps, start, &user, &about).await?),
     };
     let mut challenge = Challenge::default();
-    for (name, value, flag) in first {
+    for (name, value, flag) in first.pairs {
         match &*name {
             "AUTH_SESSKEY" => challenge.session_key = value,
             "AUTH_VFR_DATA" => (challenge.verifier, challenge.verifier_type) = (value, flag),
@@ -449,13 +457,75 @@ async fn log_in(
     if !config.session.is_empty() {
         pairs.push(("AUTH_ALTER_SESSION", &session, 1));
     }
-    let last = log_in_step(wire, caps, function::LOG_IN, &user, &pairs).await?;
-    let response = last.iter().find(|(name, ..)| name == "AUTH_SVR_RESPONSE");
+    if let Some(class) = &config.shared {
+        pairs.push(("AUTH_KPPL_CONN_CLASS", class, 0));
+    }
+    if let Some(other) = &config.acts_for {
+        pairs.push(("PROXY_CLIENT_NAME", other, 0));
+    }
+    let hidden;
+    let mut flags = LOG_ON | WITH_PASSWORD | right;
+    // Version 11 only does that for a session that is there already.
+    let changes_later = !caps.since_12_1();
+    if let Some(password) = config.new_password.as_ref().filter(|_| !changes_later) {
+        hidden = answer.keys.hide(password.as_bytes())?;
+        pairs.push(("AUTH_NEWPASSWORD", &hidden, 0));
+        flags = CHANGE_PASSWORD | WITH_PASSWORD | right;
+    }
+    let last = How { function: function::LOG_IN, sequence: 2, flags };
+    let last = log_in_step(wire, caps, last, &user, &pairs).await?;
+    let found = |name: &str| {
+        let pair = last.pairs.iter().find(|(there, ..)| there == name);
+        pair.map_or("", |(_, value, _)| value)
+    };
     // Without it, this may be anybody who wants to be told what the program saves.
-    answer.check(response.map_or("", |(_, response, _)| response))?;
-    let number = last.iter().find(|(name, ..)| name == "AUTH_VERSION_NO");
-    let number = number.and_then(|(_, number, _)| number.parse().ok()).unwrap_or_default();
-    Ok((caps, version(number)))
+    answer.check(found("AUTH_SVR_RESPONSE"))?;
+    let session = Session {
+        id: found("AUTH_SESSION_ID").parse().unwrap_or_default(),
+        serial: found("AUTH_SERIAL_NUM").parse().unwrap_or_default(),
+        service: found("AUTH_SC_SERVICE_NAME").to_owned(),
+        instance: found("AUTH_INSTANCENAME").to_owned(),
+        database: found("AUTH_SC_DBUNIQUE_NAME").to_owned(),
+        warning: last.warning.clone(),
+    };
+    let version = version(found("AUTH_VERSION_NO").parse().unwrap_or_default());
+    let logged_in = LoggedIn { caps, version, session, user, keys: answer.keys };
+    if let Some(password) = config.new_password.as_ref().filter(|_| changes_later) {
+        let mut out = Output { small_chunks: !caps.large_chunks, ..Output::default() };
+        change_password(&mut out, &caps, 3, &logged_in, &config.password, password)?;
+        wire.send(&out.data).await?;
+        let mut reply = Reply::new(caps, Asked::LogIn, [].into());
+        wire.receive(&mut reply).await?;
+        answered(reply)?;
+    }
+    Ok(logged_in)
+}
+
+/// What is known after logging in.
+#[derive(Debug)]
+pub struct LoggedIn {
+    pub caps: Capabilities,
+    pub version: [u8; 5],
+    pub session: Session,
+    pub user: String,
+    pub keys: Keys,
+}
+
+/// Writes the message that gives the user of an open session another password.
+pub fn change_password(
+    out: &mut Output,
+    caps: &Capabilities,
+    sequence: u8,
+    LoggedIn { user, keys, .. }: &LoggedIn,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let flags = CHANGE_PASSWORD | WITH_PASSWORD;
+    let how = How { function: function::LOG_IN, sequence, flags };
+    let (old, new) = (keys.hide(old.as_bytes())?, keys.hide(new.as_bytes())?);
+    let pairs = [("AUTH_PASSWORD", &*old, 0), ("AUTH_NEWPASSWORD", &*new, 0)];
+    log_in_message(out, caps, how, user, &pairs);
+    Ok(())
 }
 
 /// Takes a version apart, which has other sizes for its parts since 18.
@@ -469,7 +539,7 @@ fn version(number: u32) -> [u8; 5] {
     }
 }
 
-pub async fn connect(config: &Config) -> Result<(Wire, Capabilities, [u8; 5])> {
+pub async fn connect(config: &Config) -> Result<(Wire, LoggedIn)> {
     let work = async {
         let (mut wire, fast) = find(config).await?;
         let known = if fast && config.newest_field_version >= FIELD_VERSION {
@@ -477,8 +547,8 @@ pub async fn connect(config: &Config) -> Result<(Wire, Capabilities, [u8; 5])> {
         } else {
             Some(negotiate(&mut wire, config).await?)
         };
-        let (caps, version) = log_in(&mut wire, known, config).await?;
-        Ok((wire, caps, version))
+        let logged_in = log_in(&mut wire, known, config).await?;
+        Ok((wire, logged_in))
     };
     tokio::time::timeout(config.connect_timeout, work).await.map_err(|_| Error::Timeout)?
 }

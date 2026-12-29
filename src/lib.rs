@@ -52,6 +52,7 @@ mod reply;
 mod request;
 mod row;
 mod rows;
+mod session;
 mod statement;
 #[cfg(feature = "tls")]
 mod tls;
@@ -77,6 +78,7 @@ pub use row::{ColumnIndex, Row, ValueRef};
 pub use rows::Rows;
 #[cfg(feature = "tls")]
 pub use rustls;
+pub use session::{Privilege, Session, Tags};
 pub use statement::StatementKind;
 #[cfg(feature = "tls")]
 pub use tls::TlsConfig;

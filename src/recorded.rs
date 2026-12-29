@@ -354,7 +354,7 @@ fn what_was_recorded() {
         let locators = rows("locators");
         assert_eq!(locators[3].get::<Lob>(1).unwrap().size(), Some(75 * 5));
         assert_eq!(locators[3].get::<Lob>(2).unwrap().size(), Some(300));
-        assert_eq!(locators[0].get::<Option<Lob>>(1).unwrap().is_none(), true);
+        assert!(locators[0].get::<Option<Lob>>(1).unwrap().is_none());
         assert_eq!(rows("long")[2].get::<&str>(1).unwrap(), "aé€😀".repeat(60));
         let returned = find("returned");
         assert_eq!(returned.outputs[1][3].as_str(), Some(&*"aé€😀".repeat(60)));

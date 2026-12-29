@@ -229,9 +229,9 @@ async fn types_in_types() {
             }
 
             // As parts of a query, and without a table.
-            let sql = format!("SELECT COUNT(*) FROM TABLE(:1) WHERE column_value LIKE '%5'");
+            let sql = "SELECT COUNT(*) FROM TABLE(:1) WHERE column_value LIKE '%5'";
             let list = person.attribute_type("phones").unwrap().list(&many).unwrap();
-            let count = connection.query_one(&sql, (list,)).await.unwrap();
+            let count = connection.query_one(sql, (list,)).await.unwrap();
             assert_eq!(count.get::<i64>(0).unwrap(), 30);
             let sql = format!(
                 "SELECT {prefix}_grid({prefix}_phones('a', 'b'), NULL, {prefix}_phones()) FROM dual"

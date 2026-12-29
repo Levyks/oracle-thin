@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::convert::{FromRow, FromValue};
 use crate::date;
 use crate::error::{Error, OracleError, Result};
-use crate::handshake;
+use crate::handshake::{self, LoggedIn};
 use crate::lob::{Lob, Operation};
 use crate::object::ObjectType;
 use crate::params::{Given, Params};
@@ -20,6 +20,7 @@ use crate::reply::{Asked, NO_MORE_ROWS, Reply, Way, message, utf16};
 use crate::request::{self, Execute, function};
 use crate::row::Row;
 use crate::rows::Rows;
+use crate::session::{Session, Tags};
 use crate::statement::{self, Parsed, StatementKind};
 use crate::value::{ColumnInfo, ColumnObject, Declared, OracleType, Value, declare};
 use crate::wire::Wire;
@@ -213,7 +214,7 @@ impl QueryResult {
 /// ```
 pub struct Connection {
     inner: Mutex<Inner>,
-    version: [u8; 5],
+    logged_in: LoggedIn,
 }
 
 /// Where a call is.
@@ -259,6 +260,12 @@ struct Inner {
     arrived: Vec<Ahead>,
     /// The types of objects that somebody needed, by the name that was asked for.
     types: HashMap<String, ObjectType>,
+    /// What the server should be told about the program with the next call.
+    tags: Option<Tags>,
+    /// What it was told with a call that may not have been sent.
+    telling: Option<Tags>,
+    /// The process belongs to the server's own pool.
+    is_shared: bool,
 }
 
 /// The next rows of a query, which were asked for already.
@@ -308,14 +315,14 @@ impl Connection {
     }
 
     pub async fn connect_with(config: Config) -> Result<Self> {
-        let (wire, caps, version) = handshake::connect(&config).await?;
+        let (wire, logged_in) = handshake::connect(&config).await?;
         let size = std::num::NonZeroUsize::new(config.statement_cache_size);
         let inner = Inner {
             wire,
-            caps,
+            caps: logged_in.caps,
             state: State::Idle,
-            // Logging in took the first two.
-            sequence: 2,
+            // Logging in took up to three.
+            sequence: 3,
             in_transaction: false,
             inline_lobs: config.inline_lobs,
             first_rows: config.first_rows,
@@ -330,14 +337,56 @@ impl Connection {
             ahead: None,
             arrived: Vec::new(),
             types: HashMap::new(),
+            tags: None,
+            telling: None,
+            is_shared: config.shared.is_some(),
         };
-        Ok(Connection { inner: Mutex::new(inner), version })
+        Ok(Connection { inner: Mutex::new(inner), logged_in })
     }
 
     /// The version of the server, such as `[19, 22, 0, 0, 0]`. For what only newer ones can do,
     /// compare it: `connection.server_version() >= [12, 2, 0, 0, 0]`.
     pub fn server_version(&self) -> [u8; 5] {
-        self.version
+        self.logged_in.version
+    }
+
+    /// What the server said about the session when it began.
+    pub fn session(&self) -> &Session {
+        &self.logged_in.session
+    }
+
+    /// Says what the connection is doing, for whoever looks after the database. This takes no trip,
+    /// as the server is told together with the next call.
+    ///
+    /// ```no_run
+    /// # async fn run(connection: oracle_thin::Connection) -> oracle_thin::Result<()> {
+    /// use oracle_thin::Tags;
+    ///
+    /// connection.tag(Tags::default().module("billing").action("send invoices")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn tag(&self, tags: Tags) -> Result<()> {
+        self.ready().await?.tags.get_or_insert_default().merge(tags);
+        Ok(())
+    }
+
+    /// Gives the user of the session another password.
+    pub async fn change_password(&self, old: &str, new: &str) -> Result<()> {
+        let mut inner = self.ready().await?;
+        let mut out = inner.message();
+        let sequence = inner.sequence();
+        handshake::change_password(&mut out, &inner.caps, sequence, &self.logged_in, old, new)?;
+        let mut reply = Reply::new(inner.caps, Asked::LogIn, [].into());
+        inner.round(out, &mut reply).await?;
+        reply.end.error.map_or(Ok(()), |e| Err(Error::Oracle(e)))
+    }
+
+    /// Gives the process of the server back to its pool until the next call, for a connection with
+    /// [`Config::shared`]. What wasn't committed is undone, and rows that are left can't be read any
+    /// more. For any other connection, this does nothing.
+    pub async fn release(&self) -> Result<()> {
+        self.ready().await?.release().await
     }
 
     /// Whether it can't be used any more: it failed, a call was cancelled halfway, or the server
@@ -758,6 +807,12 @@ impl Inner {
             request::close_cursors(&mut out, &self.caps, sequence, &self.unused);
             self.closing = std::mem::take(&mut self.unused);
         }
+        self.telling = self.tags.take();
+        if let Some(tags) = self.telling.take() {
+            let sequence = self.sequence();
+            request::tags(&mut out, &self.caps, sequence, &tags);
+            self.telling = Some(tags);
+        }
         out
     }
 
@@ -784,10 +839,41 @@ impl Inner {
         Ok(())
     }
 
+    /// See [`Connection::release`].
+    async fn release(&mut self) -> Result<()> {
+        if !self.is_shared {
+            return Ok(());
+        }
+        // The next call may get another session, which has none of these statements.
+        let statements = self.statements.iter_mut().flat_map(|all| {
+            std::iter::from_fn(|| all.pop_lru()).map(|(_, statement)| statement.cursor)
+        });
+        let open = std::mem::take(&mut self.open).into_iter().map(|(cursor, _)| cursor);
+        self.unused.extend(statements.chain(open).filter(|cursor| *cursor != 0));
+        self.types.clear();
+        if self.in_transaction || !self.unused.is_empty() {
+            self.simple(function::ROLLBACK).await?;
+        }
+        self.send_release(false).await
+    }
+
+    async fn send_release(&mut self, ends: bool) -> Result<()> {
+        let mut out = Output::default();
+        let sequence = self.sequence();
+        request::release(&mut out, &self.caps, sequence, ends);
+        self.state = State::Sending;
+        self.wire.send(&out.data).await?;
+        self.state = State::Idle;
+        Ok(())
+    }
+
     async fn log_off(&mut self) -> Result<()> {
         // It would save what was changed.
         if self.in_transaction {
             self.simple(function::ROLLBACK).await?;
+        }
+        if self.is_shared {
+            return self.send_release(true).await;
         }
         self.simple(function::LOG_OFF).await
     }
@@ -952,6 +1038,7 @@ impl Inner {
                 Err(e) => {
                     // The server wasn't told about these.
                     self.unused.append(&mut self.closing);
+                    self.tags = self.telling.take();
                     return Err(e);
                 }
             };

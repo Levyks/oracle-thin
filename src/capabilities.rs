@@ -123,6 +123,8 @@ impl Capabilities {
             (23, 0x01 | 0x02 | 0x04 | 0x40 | 0x08 | 0x80),
             (26, 0x04),
             (27, 1),
+            // Processes of the server's own pool.
+            (31, 0x10),
             (34, 12),
             // Large chunks. A block that returns the rows of a cursor is an error of its own.
             (37, if self.large_chunks { 0x20 | 0x80 | 0x08 } else { 0 }),

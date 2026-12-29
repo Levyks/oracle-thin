@@ -67,6 +67,7 @@ impl managed::Manager for Manager {
             if connection.in_transaction() {
                 connection.rollback().await?;
             }
+            connection.release().await?;
             if connection.is_closed() { Err(Error::Closed) } else { Ok(()) }
         };
         Ok(tokio::time::timeout(MOST, clean).await.map_err(|_| Error::Timeout)??)

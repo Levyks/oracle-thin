@@ -6,6 +6,7 @@ use crate::buffer::Output;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
 use crate::reply::message;
+use crate::session::Tags;
 use crate::statement::{Parsed, StatementKind};
 use crate::value::{ColumnInfo, Declared, OracleType, Value};
 
@@ -24,7 +25,9 @@ pub mod function {
     pub const CLOSE_CURSORS: u8 = 105;
     pub const LOG_IN_START: u8 = 118;
     pub const LOG_IN: u8 = 115;
+    pub const SET_TAGS: u8 = 135;
     pub const PING: u8 = 147;
+    pub const RELEASE: u8 = 163;
     pub const BEGIN_PIPELINE: u8 = 199;
     pub const END_PIPELINE: u8 = 200;
 }
@@ -53,6 +56,56 @@ pub fn begin_pipeline(out: &mut Output, caps: &Capabilities, sequence: u8) {
     out.number(0u32);
     out.u8(0);
     out.u8(STOPS_AFTER_ERROR);
+}
+
+/// Goes in front of another call: what the program is doing, for whoever looks at the session.
+pub fn tags(out: &mut Output, caps: &Capabilities, sequence: u8, tags: &Tags) {
+    let Tags { module, action, client_id, client_info, operation } = tags;
+    let operation = operation.as_ref().filter(|_| caps.since_12_1());
+    let mut flags = 0u32;
+    for (flag, given) in [
+        (0x1, client_id.is_some()),
+        // The server doesn't take a module without an action.
+        (0x8 | 0x10, module.is_some()),
+        (0x10, action.is_some()),
+        (0x100, client_info.is_some()),
+        (0x200, operation.is_some()),
+    ] {
+        flags |= if given { flag } else { 0 };
+    }
+    out.u8(message::PIGGYBACK);
+    header(out, caps, function::SET_TAGS, sequence);
+    out.zeros(2);
+    out.number(flags);
+    let size = |out: &mut Output, text: Option<&String>| {
+        out.u8(text.is_some().into());
+        out.size(text.map_or(0, String::len));
+    };
+    size(out, client_id.as_ref());
+    size(out, module.as_ref());
+    size(out, action.as_ref());
+    // Things that nobody uses here.
+    out.zeros(4);
+    size(out, client_info.as_ref());
+    out.zeros(4);
+    if caps.since_12_1() {
+        size(out, operation);
+    }
+    let texts =
+        [client_id.as_ref(), module.as_ref(), action.as_ref(), client_info.as_ref(), operation];
+    for text in texts.into_iter().flatten().filter(|text| !text.is_empty()) {
+        out.bytes(text.as_bytes());
+    }
+}
+
+/// Gives the process back to the server's own pool. The server says nothing to that.
+pub fn release(out: &mut Output, caps: &Capabilities, sequence: u8, ends: bool) {
+    /// The session won't be needed any more.
+    const ENDS: u32 = 2;
+    out.u8(message::NO_ANSWER);
+    header(out, caps, function::RELEASE, sequence);
+    out.zeros(2);
+    out.number(if ends { ENDS } else { 0 });
 }
 
 /// Goes in front of another call: the statements that nobody will run again.

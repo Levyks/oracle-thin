@@ -89,8 +89,28 @@ pub struct Answer {
     pub password: String,
     /// Lets the server check the password with less work.
     pub speedy_key: Option<String>,
+    pub keys: Keys,
+}
+
+/// What only both sides know, for as long as the session lasts.
+#[derive(Clone)]
+pub struct Keys {
     verifier: Verifier,
     key: Vec<u8>,
+}
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keys")
+    }
+}
+
+impl Keys {
+    /// Something that the server has to read, such as a password.
+    pub fn hide(&self, secret: &[u8]) -> Result<String> {
+        let salted = [&random(16)?, secret].concat();
+        Ok(hex(&encrypt(self.verifier, &self.key, &salted)?))
+    }
 }
 
 /// How often a password may be hashed. Fewer times than Oracle's own settings would make it easy
@@ -149,22 +169,22 @@ impl Answer {
             let iterations = allowed(KEY_HASHES, challenge.key_iterations)?;
             derive(both.as_bytes(), &salt, iterations, key_size)
         };
-        let salted = |secret: &[u8]| Ok::<_, Error>([&random(16)?, secret].concat());
-        let password = hex(&encrypt(verifier, &key, &salted(password)?)?);
+        let keys = Keys { verifier, key };
+        let password = keys.hide(password)?;
         let speedy_key = match password_key {
             Some(secret) => {
-                let mut speedy = hex(&encrypt(verifier, &key, &salted(&secret)?)?);
+                let mut speedy = keys.hide(&secret)?;
                 speedy.truncate(160);
                 Some(speedy)
             }
             None => None,
         };
-        Ok(Answer { session_key, password, speedy_key, verifier, key })
+        Ok(Answer { session_key, password, speedy_key, keys })
     }
 
     /// Checks that the server knows the password too.
     pub fn check(&self, response: &str) -> Result<()> {
-        let plain = decrypt(self.verifier, &self.key, &from_hex(response)?)?;
+        let plain = decrypt(self.keys.verifier, &self.keys.key, &from_hex(response)?)?;
         match plain.get(16..32) {
             Some(b"SERVER_TO_CLIENT") => Ok(()),
             _ => Err(failed("the server doesn't know the password either")),
@@ -213,10 +233,10 @@ mod tests {
             let challenge = challenge(verifier_type, length);
             let answer = Answer::new(&challenge, b"tiger").unwrap();
             let password = from_hex(&answer.password).unwrap();
-            let password = decrypt(answer.verifier, &answer.key, &password).unwrap();
+            let password = decrypt(answer.keys.verifier, &answer.keys.key, &password).unwrap();
             assert_eq!(password[16..21], *b"tiger");
             let proof = [&[1; 16][..], b"SERVER_TO_CLIENT"].concat();
-            let proof = hex(&encrypt(answer.verifier, &answer.key, &proof).unwrap());
+            let proof = hex(&encrypt(answer.keys.verifier, &answer.keys.key, &proof).unwrap());
             answer.check(&proof).unwrap();
             assert!(answer.check(&hex(&[0; 32])).is_err());
         }

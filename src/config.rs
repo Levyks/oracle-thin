@@ -2,6 +2,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::session::Privilege;
 #[cfg(feature = "tls")]
 use crate::tls::TlsConfig;
 
@@ -40,6 +41,10 @@ pub struct Config {
     pub(crate) inline_lobs: bool,
     pub(crate) first_rows: Option<u32>,
     pub(crate) session: Vec<(String, String)>,
+    pub(crate) new_password: Option<String>,
+    pub(crate) acts_for: Option<String>,
+    pub(crate) privilege: Option<Privilege>,
+    pub(crate) shared: Option<String>,
     pub(crate) newest_field_version: u8,
     #[cfg(feature = "tls")]
     pub(crate) tls: Option<TlsConfig>,
@@ -76,6 +81,10 @@ impl Config {
             inline_lobs: false,
             first_rows: None,
             session: Vec::new(),
+            new_password: None,
+            acts_for: None,
+            privilege: None,
+            shared: None,
             newest_field_version: u8::MAX,
             #[cfg(feature = "tls")]
             tls: None,
@@ -133,6 +142,37 @@ impl Config {
         self
     }
 
+    /// Asks for a right of an administrator, which `SYS` has to. `?privilege=sysdba` in a URL.
+    pub fn privilege(mut self, privilege: Privilege) -> Self {
+        self.privilege = Some(privilege);
+        self
+    }
+
+    /// Makes the session one of another user, with the password of the one who logs in. The other has
+    /// to allow it: `ALTER USER app GRANT CONNECT THROUGH proxy`.
+    pub fn act_for(mut self, user: impl Into<String>) -> Self {
+        self.acts_for = Some(user.into());
+        self
+    }
+
+    /// Sets another password while logging in. Since 12.1, this works when the old one has expired.
+    pub fn new_password(mut self, password: impl Into<String>) -> Self {
+        self.new_password = Some(password.into());
+        self
+    }
+
+    /// Uses a process of the server's own pool, which Oracle calls DRCP. Good for many programs that
+    /// each have few connections, as they share the processes. Only those with the same `class` get
+    /// a session that was used before. `?shared=…` in a URL.
+    ///
+    /// A connection keeps its process until [`Connection::release`](crate::Connection::release), or
+    /// until it goes back to a [`Pool`](crate::Pool). The administrator has to start the server's
+    /// pool first: `EXECUTE DBMS_CONNECTION_POOL.START_POOL()`.
+    pub fn shared(mut self, class: impl Into<String>) -> Self {
+        self.shared = Some(class.into());
+        self
+    }
+
     /// Speaks as drivers of an older version did: 12 is Oracle 19, 14 is 20 and 24 is 23.4. The
     /// server answers in the same way, which lets the tests try it without such a server.
     #[doc(hidden)]
@@ -159,9 +199,10 @@ impl Config {
             ServiceMethod::ServiceName(name) => format!("SERVICE_NAME={name}"),
             ServiceMethod::Sid(sid) => format!("SID={sid}"),
         };
+        let shared = if self.shared.is_some() { "(SERVER=POOLED)" } else { "" };
         format!(
             "(DESCRIPTION=(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={port}))\
-             (CONNECT_DATA=({service})))"
+             (CONNECT_DATA={shared}({service})))"
         )
     }
 }
@@ -227,6 +268,12 @@ impl Config {
                     config = config.tls(TlsConfig::from_pem_file(path)?);
                 }
                 ("tls", "false") => {}
+                ("privilege", name) => {
+                    let privilege = Privilege::from_name(name);
+                    let privilege = privilege.ok_or_else(|| bad("has an unknown privilege"))?;
+                    config = config.privilege(privilege);
+                }
+                ("shared", class) => config = config.shared(class),
                 #[cfg(not(feature = "tls"))]
                 ("tls" | "tls_certificates", _) => {
                     return Err(bad("asks for encryption, which needs the feature `tls`"));
@@ -242,8 +289,9 @@ impl Config {
 ///
 /// - `oracle://user:password@host:port/service_name`. Characters with a meaning in a URL are
 ///   written like `%40`. These options can follow after `?`, with `&` between them:
-///   `connect_timeout=5` in seconds, `sid=…` in place of the service, `tls=true`, and
-///   `tls_certificates=…` with the path of a PEM file.
+///   `connect_timeout=5` in seconds, `sid=…` in place of the service, `tls=true`,
+///   `tls_certificates=…` with the path of a PEM file, `privilege=sysdba`, and `shared=…` with a
+///   class.
 /// - `host:port/service_name`, `host/service_name` or `host:port:sid`, without a user.
 impl FromStr for Config {
     type Err = Error;
@@ -313,7 +361,11 @@ mod tests {
             let config = parse(&format!("oracle://{text}")).unwrap();
             assert_eq!(config.service, ServiceMethod::Sid("ORCL".to_owned()), "{text}");
         }
+        let config = parse("oracle://sys:a@db/x?privilege=SYSDBA&shared=web").unwrap();
+        assert_eq!(config.privilege, Some(Privilege::SysDba));
+        assert!(config.descriptor().contains("(CONNECT_DATA=(SERVER=POOLED)(SERVICE_NAME=x))"));
         for bad in [
+            "me:secret@db/x?privilege=god",
             "me:secret@db",
             "me:secret%4@db/x",
             "me:secret@db/x?tls=maybe",

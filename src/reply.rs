@@ -32,6 +32,7 @@ pub mod message {
     pub const FLUSH_OUT_BINDS: u8 = 19;
     pub const BIT_VECTOR: u8 = 21;
     pub const SERVER_PIGGYBACK: u8 = 23;
+    pub const NO_ANSWER: u8 = 26;
     pub const TOKEN: u8 = 33;
     pub const FAST_LOG_IN: u8 = 34;
 }
@@ -123,6 +124,7 @@ pub struct Reply {
     /// Which of them will be an object, once its type is known: the place, and which value of it.
     pub images: Vec<(usize, usize, Image)>,
     pub pairs: Vec<(String, String, u32)>,
+    pub warning: Option<String>,
     pub lob_data: Vec<u8>,
     pub locator: Vec<u8>,
     /// What was asked about a LOB: how much, and whether it is so.
@@ -242,6 +244,7 @@ impl Reply {
             outputs: vec![Vec::new(); places],
             images: Vec::new(),
             pairs: Vec::new(),
+            warning: None,
             lob_data: Vec::new(),
             locator: Vec::new(),
             amount: 0,
@@ -333,11 +336,12 @@ impl Reply {
             },
             message::IO_VECTOR => self.io_vector(input)?,
             message::WARNING => {
-                input.skip_numbers(1)?;
+                let code = input.number()?;
                 let length = input.size()?;
                 input.skip_numbers(1)?;
-                if length > 0 {
-                    input.bytes()?;
+                if code > 0 && length > 0 {
+                    let message = input.bytes()?.unwrap_or_default();
+                    self.warning = Some(String::from_utf8_lossy(&message).trim_end().to_owned());
                 }
             }
             message::SERVER_PIGGYBACK => server_piggyback(input)?,
@@ -868,8 +872,10 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
         );
         Error::Data(message)
     })?;
-    let object =
-        (oracle_type == OracleType::Object).then(|| ColumnObject::Named(schema, type_name));
+    let object = match oracle_type {
+        OracleType::Object => Some(ColumnObject::Named(schema, type_name)),
+        _ => None,
+    };
     Ok(ColumnInfo {
         name,
         oracle_type,

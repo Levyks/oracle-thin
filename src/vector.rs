@@ -124,12 +124,13 @@ impl Vector {
         let size = |each: usize| count.checked_mul(each).ok_or(Error::Incomplete);
         Ok(match format {
             2 => {
-                let bytes = input.take(size(4)?)?.chunks_exact(4);
+                let bytes = input.take(size(4)?)?.as_chunks::<4>().0.iter();
                 let values = bytes.map(|b| read_float(b).map(|value| value as f32));
                 Vector::Float32(values.collect::<Result<_>>()?)
             }
             3 => {
-                let values = input.take(size(8)?)?.chunks_exact(8).map(read_float);
+                let values = input.take(size(8)?)?.as_chunks::<8>().0;
+                let values = values.iter().map(|b| read_float(b));
                 Vector::Float64(values.collect::<Result<_>>()?)
             }
             4 => Vector::Int8(input.take(count)?.iter().map(|b| b.cast_signed()).collect()),
