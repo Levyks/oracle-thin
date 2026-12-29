@@ -91,4 +91,3 @@ for (key, line) in result.output::<Object>(0)?.entries::<&Object>()? {
 - A `CLOB` or `BLOB` in an object is always a `Lob`, which [`read_lob`](values.md#clob-and-blob) reads.
 - `REF`, `ANYDATA` and keys that are texts can't be read. The error names the attribute.
 - If another program changes a type, a connection that knew the old one has to be opened again.
-- Oracle 23 hangs when an object goes into a table that stores a part of it with `NESTED TABLE … STORE AS`, if that part is of a type that is `NOT FINAL`. Its own driver has the same problem.

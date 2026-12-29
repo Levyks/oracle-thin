@@ -290,6 +290,42 @@ async fn types_in_types() {
         })
         .await;
 
+        // Stored in a table of their own, where the wrong kind of NULL makes a server hang.
+        let holder = connection.object_type(&format!("{prefix}_holder")).await.unwrap();
+        let (shape, shapes) = (holder.attribute_type("one"), holder.attribute_type("many"));
+        let boxed = connection.object_type(&format!("{prefix}_box")).await.unwrap();
+        let area = |n: i64| shape.unwrap().object(params! { area: n }).unwrap();
+        let boxed = boxed.object(params! { area: 7, depth: 8 }).unwrap();
+        let many = shapes.unwrap().list([area(1), boxed.clone()]).unwrap();
+        let table = format!("(id NUMBER, h {prefix}_holder) NESTED TABLE h.many STORE AS {prefix}_h");
+        with_table_like(connect().await, &table, async |_, table| {
+            let rows = [
+                (1, holder.object(params! { last: 1 }).unwrap()),
+                (2, holder.object(params! { one: boxed, many: many, last: 2 }).unwrap()),
+            ];
+            let insert = format!("INSERT INTO {table} VALUES (:1, :2)");
+            for row in rows.clone() {
+                let insert = connection.execute(&insert, row);
+                let limit = std::time::Duration::from_secs(20);
+                tokio::time::timeout(limit, insert).await.expect("it hangs").unwrap();
+            }
+            connection.execute_batch_and_commit(&insert, rows).await.unwrap();
+            let sql = format!("SELECT h FROM {table} ORDER BY id");
+            let rows = connection.query_as::<(Object,)>(&sql, ()).await.unwrap();
+            assert_eq!(rows.len(), 4);
+            for (none,) in &rows[..2] {
+                assert!(none.get::<Option<&Object>>("many").unwrap().is_none());
+                assert_eq!(none.get::<i64>("last").unwrap(), 1);
+            }
+            for (full,) in &rows[2..] {
+                let many = full.get::<&Object>("many").unwrap().items::<&Object>().unwrap();
+                let areas: Vec<i64> = many.iter().map(|o| o.get("area").unwrap()).collect();
+                assert_eq!((areas, full.get::<i64>("last").unwrap()), (vec![1, 7], 2));
+                assert_eq!(many[1].get::<i64>("depth").unwrap(), 8);
+            }
+        })
+        .await;
+
         // Both ways through a block, and out of a statement.
         let block = &format!(
             "DECLARE p {prefix}_person := :1;

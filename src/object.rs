@@ -299,6 +299,7 @@ impl Object {
                         }
                     }
                     value if value.is_null() => {
+                        // With the other one, a server reads on until its end, or never stops.
                         let null = if ty.is_apart(in_collection) { NULL } else { NO_OBJECT };
                         out.push(null);
                     }
