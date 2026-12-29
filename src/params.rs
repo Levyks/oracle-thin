@@ -52,6 +52,12 @@ impl Named {
     }
 }
 
+impl Named {
+    pub(crate) fn into_pairs(self) -> Vec<(String, Value)> {
+        self.0
+    }
+}
+
 impl<N: Into<String>, V: Into<Value>> FromIterator<(N, V)> for Named {
     fn from_iter<I: IntoIterator<Item = (N, V)>>(pairs: I) -> Self {
         Named(pairs.into_iter().map(|(name, value)| (name.into(), value.into())).collect())

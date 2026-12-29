@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -13,15 +14,17 @@ use crate::date;
 use crate::error::{Error, OracleError, Result};
 use crate::handshake;
 use crate::lob::{Lob, Operation};
+use crate::object::ObjectType;
 use crate::params::{Given, Params};
 use crate::reply::{Asked, NO_MORE_ROWS, Reply, Way, message, utf16};
 use crate::request::{self, Execute, function};
 use crate::row::Row;
 use crate::rows::Rows;
 use crate::statement::{self, Parsed, StatementKind};
-use crate::value::{ColumnInfo, Declared, OracleType, Value, declare};
+use crate::value::{ColumnInfo, ColumnObject, Declared, OracleType, Value, declare};
 use crate::wire::Wire;
 
+mod objects;
 mod pipeline;
 
 pub use pipeline::{Pipeline, PipelineError};
@@ -75,8 +78,8 @@ pub struct Cursor(Arc<Run>);
 
 impl Cursor {
     pub(crate) fn new(cursor: u16, columns: Arc<[ColumnInfo]>) -> Self {
-        let defines = columns.iter().any(|c| c.oracle_type.is_lob());
-        Cursor(Arc::new(Run::new(cursor, columns, defines)))
+        // Without that, servers before 23 don't expect a NULL among the rows, and fail.
+        Cursor(Arc::new(Run::new(cursor, columns, true)))
     }
 
     pub fn columns(&self) -> &[ColumnInfo] {
@@ -254,6 +257,8 @@ struct Inner {
     ahead: Option<Ahead>,
     /// The ones that had to be read before they were needed.
     arrived: Vec<Ahead>,
+    /// The types of objects that somebody needed, by the name that was asked for.
+    types: HashMap<String, ObjectType>,
 }
 
 /// The next rows of a query, which were asked for already.
@@ -324,6 +329,7 @@ impl Connection {
             lobs: 0,
             ahead: None,
             arrived: Vec::new(),
+            types: HashMap::new(),
         };
         Ok(Connection { inner: Mutex::new(inner), version })
     }
@@ -563,6 +569,47 @@ impl Connection {
         self.ready().await?.create_lob(content).await
     }
 
+    /// Asks how large a LOB is now, which only needs a trip for the ones whose
+    /// [`size`](Lob::size) isn't known, or that somebody changed.
+    pub async fn lob_size(&self, lob: &Lob) -> Result<u64> {
+        self.ready().await?.lob_size(lob).await
+    }
+
+    /// Reads a part of a LOB: up to `amount` from `from`, which is 0 for its start. Both count what
+    /// its [`size`](Lob::size) does, so a part of a `CLOB` mustn't begin or end in the middle of an
+    /// emoji, which counts as 2.
+    pub async fn read_lob_part(&self, lob: &Lob, from: u64, amount: u64) -> Result<Value> {
+        self.ready().await?.read_lob_part(lob, from, amount).await
+    }
+
+    /// Replaces a part of a LOB, or adds to it, from a place that is counted as in
+    /// [`read_lob_part`](Self::read_lob_part). Returns how much was written.
+    ///
+    /// To change the one of a row, that row has to be locked: `SELECT body FROM documents WHERE
+    /// id = :1 FOR UPDATE`.
+    pub async fn write_lob(
+        &self,
+        lob: &mut Lob,
+        from: u64,
+        content: impl Into<Value>,
+    ) -> Result<u64> {
+        let content = content.into();
+        self.ready().await?.write_lob(lob, from, &content).await
+    }
+
+    /// Cuts off what a LOB has after `size`.
+    pub async fn trim_lob(&self, lob: &mut Lob, size: u64) -> Result<()> {
+        let mut inner = self.ready().await?;
+        lob.locator = inner.lob(Operation::Trim { size }, &lob.locator, &[]).await?.locator.into();
+        lob.size = Some(size);
+        Ok(())
+    }
+
+    /// Whether the file of a `BFILE` is there.
+    pub async fn file_exists(&self, lob: &Lob) -> Result<bool> {
+        Ok(self.ready().await?.lob(Operation::FileExists, &lob.locator, &[]).await?.is)
+    }
+
     pub async fn free_lob(&self, lob: Lob) -> Result<()> {
         self.ready().await?.free_lob(&lob).await
     }
@@ -779,6 +826,10 @@ impl Inner {
         } else {
             self.run(sql, &mut statement, &rows, commits).await
         };
+        if statement.parsed.kind == StatementKind::Ddl {
+            // It may have changed one.
+            self.types.clear();
+        }
         self.keep(key, statement);
         result
     }
@@ -929,7 +980,7 @@ impl Inner {
         let mut declared = Vec::with_capacity(params);
         for param in 0..params {
             // A NULL without a type is of the one that the last value had.
-            let before = statement.declared.get(param).copied();
+            let before = statement.declared.get(param).cloned();
             let mut now = declare(rows, param)?.or(before).unwrap_or(Declared::NULL);
             let has_large = |row: &Cow<'_, [Value]>| {
                 // The first byte of a letter that is a pair in UTF-16.
@@ -958,7 +1009,7 @@ impl Inner {
         let known = statement.cursor != 0
             && !fills
             && statement.declared.len() == declared.len()
-            && statement.declared.iter().zip(&declared).all(|(known, new)| known.covers(*new));
+            && statement.declared.iter().zip(&declared).all(|(known, new)| known.covers(new));
         if known {
             declared.clone_from(&statement.declared);
         }
@@ -969,7 +1020,7 @@ impl Inner {
             if !ty.can_be_filled() || ty == OracleType::Cursor && kind != StatementKind::PlSql {
                 return Err(Error::Data(format!("a statement can't fill a {ty:?}")));
             }
-            places.push(place(*param, declared[*param]));
+            places.push(place(*param, &declared[*param]));
         }
         if kind != StatementKind::PlSql
             && filled.iter().enumerate().any(|(i, filled)| *filled != (i >= parsed.sent))
@@ -1033,6 +1084,8 @@ impl Inner {
         let query = statement.parsed.kind == StatementKind::Query;
         if query
             && statement.described.is_none()
+            // For a `BFILE`, version 11 sends the rows without being told anything.
+            && more && reply.rows == 0
             && reply.columns.iter().any(|c| c.oracle_type.is_lob())
         {
             return self.define_lobs(sql, statement, &reply.columns).await;
@@ -1065,12 +1118,13 @@ impl Inner {
         if reply.rows > 0 && reply.columns.iter().any(is_local) {
             reply.page.zone = self.database_zone().await?;
         }
+        if !reply.page.images.is_empty() || !reply.images.is_empty() {
+            self.read_objects(reply).await?;
+        }
         for value in reply.outputs.iter_mut().flatten() {
             if let Value::Cursor(Cursor(run)) = value {
-                if run.defines {
-                    let columns = defined(&run.columns, self.inline_lobs, &self.caps);
-                    *run = Arc::new(Run::new(run.cursor, columns, true));
-                }
+                let columns = defined(&run.columns, self.inline_lobs, &self.caps);
+                *run = Arc::new(Run::new(run.cursor, columns, true));
                 self.open.push((run.cursor, Arc::downgrade(run)));
             }
         }
@@ -1268,17 +1322,58 @@ impl Inner {
     }
 
     async fn read_lob(&mut self, lob: &Lob) -> Result<Value> {
-        let data = if lob.size == 0 {
-            Vec::new()
-        } else {
-            let read = Operation::Read { offset: 1, amount: lob.size };
-            self.lob(read, &lob.locator, &[]).await?.lob_data
+        let size = match lob.size {
+            Some(size) => size,
+            None => self.lob_size(lob).await?,
+        };
+        self.read_lob_part(lob, 0, size).await
+    }
+
+    async fn lob_size(&mut self, lob: &Lob) -> Result<u64> {
+        Ok(self.lob(Operation::Size, &lob.locator, &[]).await?.amount)
+    }
+
+    async fn read_lob_part(&mut self, lob: &Lob, from: u64, amount: u64) -> Result<Value> {
+        let read = Operation::Read { offset: from + 1, amount };
+        let data = match lob.ty {
+            // The server doesn't take that for nothing.
+            _ if amount == 0 => Vec::new(),
+            OracleType::Bfile => {
+                let open = self.lob(Operation::OpenFile, &lob.locator, &[]).await?.locator;
+                let data = self.lob(read, &open, &[]).await;
+                self.lob(Operation::CloseFile, &open, &[]).await?;
+                data?.lob_data
+            }
+            _ => self.lob(read, &lob.locator, &[]).await?.lob_data,
         };
         match lob.ty {
-            OracleType::Blob => Ok(Value::Bytes(data)),
+            OracleType::Blob | OracleType::Bfile => Ok(Value::Bytes(data)),
             _ if lob.is_utf16() => utf16(&data).map(Value::String),
             _ => text(data).map(Value::String),
         }
+    }
+
+    /// Writes to a LOB, and returns how much that was, counted as its size is.
+    async fn write_lob(&mut self, lob: &mut Lob, from: u64, content: &Value) -> Result<u64> {
+        let wide: Vec<u8>;
+        let (data, size) = match (content, lob.ty) {
+            (Value::String(text), OracleType::Clob) if lob.is_utf16() => {
+                wide = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+                (&wide[..], wide.len() / 2)
+            }
+            (Value::String(text), OracleType::Clob) => {
+                (text.as_bytes(), text.encode_utf16().count())
+            }
+            (Value::Bytes(bytes), OracleType::Blob) => (&bytes[..], bytes.len()),
+            _ => return Err(Error::Data(format!("this can't be written to a {:?}", lob.ty))),
+        };
+        if !data.is_empty() {
+            let write = Operation::Write { offset: from + 1 };
+            lob.locator = self.lob(write, &lob.locator, data).await?.locator.into();
+        }
+        let end = from + size as u64;
+        lob.size = lob.size.map(|before| before.max(end));
+        Ok(size as u64)
     }
 
     async fn free_lob(&mut self, lob: &Lob) -> Result<()> {
@@ -1295,22 +1390,8 @@ impl Inner {
         };
         self.lobs += 1;
         let locator = self.lob(Operation::CreateTemporary(ty), &[0; 40], &[]).await?.locator;
-        let mut lob = Lob { locator: locator.into(), ty, size: 0 };
-        let wide: Vec<u8>;
-        let (data, size) = match content {
-            Value::String(text) if lob.is_utf16() => {
-                wide = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
-                (&wide[..], wide.len() / 2)
-            }
-            Value::String(text) => (text.as_bytes(), text.encode_utf16().count()),
-            Value::Bytes(bytes) => (&bytes[..], bytes.len()),
-            _ => (&[][..], 0),
-        };
-        if !data.is_empty() {
-            let write = Operation::Write { offset: 1 };
-            lob.locator = self.lob(write, &lob.locator, data).await?.locator.into();
-        }
-        lob.size = size as u64;
+        let mut lob = Lob { locator: locator.into(), ty, size: Some(0) };
+        self.write_lob(&mut lob, 0, content).await?;
         Ok(lob)
     }
 }
@@ -1335,9 +1416,11 @@ pub(crate) fn defined(
 ) -> Arc<[ColumnInfo]> {
     /// The most that servers offer.
     const MOST: u32 = 0x200_0000;
+    const MOST_VECTOR: u32 = 0x10_0000;
     let columns = described.iter().cloned().map(|column| match column.oracle_type {
         // It can't be read in any other way.
         OracleType::Json => ColumnInfo { size: MOST, ..column },
+        OracleType::Vector => ColumnInfo { size: MOST_VECTOR, ..column },
         OracleType::Clob => ColumnInfo {
             size: 0,
             whole: inline_lobs,
@@ -1350,7 +1433,7 @@ pub(crate) fn defined(
     columns.collect()
 }
 
-pub(crate) fn place(param: usize, declared: Declared) -> ColumnInfo {
+pub(crate) fn place(param: usize, declared: &Declared) -> ColumnInfo {
     ColumnInfo {
         name: format!(":{}", param + 1),
         oracle_type: declared.ty,
@@ -1361,6 +1444,7 @@ pub(crate) fn place(param: usize, declared: Declared) -> ColumnInfo {
         size: if declared.ty.is_lob() { 0 } else { declared.size },
         national: false,
         whole: false,
+        object: declared.object.clone().map(ColumnObject::Known),
     }
 }
 

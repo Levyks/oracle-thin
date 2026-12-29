@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{at, config, connect, with_table, with_table_like};
+use common::{at, config, connect, with_table};
 use oracle_thin::*;
 
 fn place(ty: OracleType) -> Value {
@@ -66,7 +66,7 @@ async fn parameters_of_another_type() {
     };
     let long = "1234567890123456789012345678901234567.8";
     let pairs: [(Value, Value); 6] = [
-        (vec![1, 2].into(), "text".into()),
+        (vec![1_u8, 2].into(), "text".into()),
         (Value::Date(day(0)), Value::Timestamp(day(123_000_000))),
         (0.5.into(), long.parse::<Number>().unwrap().into()),
         (Value::Null, 5.into()),
@@ -292,28 +292,20 @@ async fn impossible_values() {
     .await;
 }
 
-/// These are refused, and the connection goes on.
+/// This is refused, and the connection goes on.
 #[tokio::test]
 async fn columns_that_cannot_be_read() {
-    let connection = connect().await;
-    let table = "(id NUMBER PRIMARY KEY, x VARCHAR2(10)) ORGANIZATION INDEX";
-    with_table_like(connection, table, async |connection, table| {
-        connection.execute(&format!("INSERT INTO {table} VALUES (1, 'x')"), &[]).await.unwrap();
-        for (sql, what) in [
-            (format!("SELECT id, ROWID, x FROM {table}"), "ROWID"),
-            ("SELECT 1, CAST('AAAAAAAAAAAAAAAAAA' AS UROWID) AS u, 2 FROM dual".to_owned(), "U"),
-            ("SELECT 1, XMLTYPE('<a/>') AS y FROM dual".to_owned(), "XMLTYPE"),
-            ("SELECT 1, CURSOR(SELECT 1 FROM dual) AS c FROM dual".to_owned(), "CURSOR"),
-        ] {
-            for _ in 0..2 {
-                let error = soon(connection.execute(&sql, &[])).await.unwrap_err();
-                assert!(matches!(&error, Error::Data(e) if e.contains(what)), "{sql}: {error}");
-                assert!(!connection.is_closed(), "{sql}");
-            }
-            // What came before belongs to the same transaction.
-            let count = one(&connection, &format!("SELECT COUNT(*) FROM {table}")).await;
-            assert_eq!(count.as_i64(), Some(1));
+    with_table(connect().await, "id NUMBER", async |connection, table| {
+        connection.execute(&format!("INSERT INTO {table} VALUES (1)"), &[]).await.unwrap();
+        let sql = "SELECT 1, CURSOR(SELECT 1 FROM dual) AS c FROM dual";
+        for _ in 0..2 {
+            let error = soon(connection.execute(sql, &[])).await.unwrap_err();
+            assert!(matches!(&error, Error::Data(e) if e.contains("CURSOR")), "{error}");
+            assert!(!connection.is_closed());
         }
+        // What came before belongs to the same transaction.
+        let count = one(&connection, &format!("SELECT COUNT(*) FROM {table}")).await;
+        assert_eq!(count.as_i64(), Some(1));
     })
     .await;
 }

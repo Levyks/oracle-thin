@@ -41,6 +41,7 @@ mod error;
 mod handshake;
 mod lob;
 mod number;
+mod object;
 mod oson;
 mod params;
 #[cfg(feature = "deadpool")]
@@ -56,6 +57,7 @@ mod statement;
 mod tls;
 mod types;
 mod value;
+mod vector;
 mod wire;
 
 pub use config::{Config, ServiceMethod};
@@ -65,6 +67,7 @@ pub use date::{DateTime, Interval, YearMonth, Zone};
 pub use error::{Error, OracleError, Result};
 pub use lob::Lob;
 pub use number::Number;
+pub use object::{Object, ObjectType};
 #[doc(hidden)]
 pub use params::Given;
 pub use params::{Named, Params};
@@ -78,6 +81,7 @@ pub use statement::StatementKind;
 #[cfg(feature = "tls")]
 pub use tls::TlsConfig;
 pub use value::{ColumnInfo, OracleType, Value};
+pub use vector::Vector;
 
 /// The examples in the guides are compiled with the tests.
 #[cfg(doctest)]

@@ -84,6 +84,24 @@ mod thin {
         Ok(found)
     }
 
+    /// So many small queries that don't depend on each other.
+    pub async fn several(c: &Connection, count: i64) -> Result<Found, Failure> {
+        let mut found = (0, 0.0);
+        let mut pipeline = c.pipeline();
+        for id in 1..=count {
+            pipeline.add(ONE, (id,));
+        }
+        for result in pipeline.run().await? {
+            for row in result.rows {
+                found.0 += 1;
+                for value in row.values() {
+                    found.1 += size(value?);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     pub async fn insert(c: &Connection, batch: i64) -> Result<Found, Failure> {
         let rows = (0..batch).map(|id| (id, format!("name {id}"), id as f64 / 4.0));
         let done = c.execute_batch_and_commit(INSERT, rows).await?.rows_affected;
@@ -320,6 +338,8 @@ fn same(a: Option<Found>, b: Option<Found>) -> bool {
 enum Work {
     Connect,
     Read(&'static str, i64),
+    /// [`ONE`] for so many ids.
+    Several(i64),
     Insert(i64),
 }
 
@@ -339,6 +359,7 @@ async fn main() -> Result<(), Failure> {
     for (name, work, times) in [
         ("connect", Work::Connect, 5),
         ("1 row by key", Work::Read(ONE, 5), 200),
+        ("10 rows by key, one query each", Work::Several(10), 50),
         ("100 rows", Work::Read(MANY, 100), 100),
         ("100 rows of numbers", Work::Read(NUMBERS, 100), 100),
         ("100000 rows", Work::Read(MANY, 100_000), 2),
@@ -369,6 +390,9 @@ async fn main() -> Result<(), Failure> {
                 Work::Read(sql, most) => {
                     a.run(times, async || thin::read(&ours, sql, *most).await).await;
                 }
+                Work::Several(count) => {
+                    a.run(times, async || thin::several(&ours, *count).await).await;
+                }
                 Work::Insert(batch) => {
                     a.run(times, async || thin::insert(&ours, *batch).await).await;
                 }
@@ -384,6 +408,14 @@ async fn main() -> Result<(), Failure> {
                     }
                     Work::Read(sql, most) => {
                         c.run(times, async || official::read(&theirs, sql, *most)).await;
+                    }
+                    Work::Several(count) => {
+                        let work = async || {
+                            (1..=*count).try_fold((0, 0.0), |sum, id| {
+                                official::read(&theirs, ONE, id).map(|f| (sum.0 + f.0, sum.1 + f.1))
+                            })
+                        };
+                        c.run(times, work).await;
                     }
                     Work::Insert(batch) => {
                         c.run(times, async || official::insert(&theirs, *batch)).await;
@@ -401,6 +433,17 @@ async fn main() -> Result<(), Failure> {
                     }
                     Work::Read(sql, most) => {
                         b.run(times, async || other::read(theirs, sql, *most).await).await;
+                    }
+                    Work::Several(count) => {
+                        let work = async || {
+                            let mut sum = (0, 0.0);
+                            for id in 1..=*count {
+                                let found = other::read(theirs, ONE, id).await?;
+                                sum = (sum.0 + found.0, sum.1 + found.1);
+                            }
+                            Ok(sum)
+                        };
+                        b.run(times, work).await;
                     }
                     Work::Insert(batch) => {
                         b.run(times, async || other::insert(theirs, *batch).await).await;

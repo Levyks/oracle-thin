@@ -153,7 +153,7 @@ async fn empty_lobs() {
             if inline {
                 assert_eq!(rows[0].get::<&str>("c").unwrap(), "é€😀");
             } else {
-                assert_eq!(rows[0].get::<Lob>("a").unwrap().size(), 0);
+                assert_eq!(rows[0].get::<Lob>("a").unwrap().size(), Some(0));
             }
             assert!(rows[1].values().all(|value| value.unwrap().is_null()));
         })
@@ -225,7 +225,7 @@ async fn types() {
     let params = [
         "0.05".parse::<Number>().unwrap().into(),
         i64::MIN.into(),
-        vec![1, 2].into(),
+        vec![1_u8, 2].into(),
         Value::Timestamp(date(7)),
         Value::Date(date(7)),
         Value::NullOf(OracleType::Number),

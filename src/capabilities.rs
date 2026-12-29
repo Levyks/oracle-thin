@@ -129,8 +129,9 @@ impl Capabilities {
             (39, 8),
             (40, 0x04 | 0x40),
             (42, 0x01 | 0x04),
-            // Tokens and pipelines.
-            (44, 0x02 | 0x04),
+            // Tokens, pipelines and vectors, also binary and sparse ones.
+            (44, 0x02 | 0x04 | 0x08),
+            (52, 0x01 | 0x02),
         ] {
             caps[place] = value;
         }

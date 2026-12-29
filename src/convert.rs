@@ -5,8 +5,10 @@ use crate::date::{DateTime, Interval, YearMonth};
 use crate::error::{Error, Result};
 use crate::lob::Lob;
 use crate::number::Number;
+use crate::object::Object;
 use crate::row::{Row, ValueRef};
 use crate::value::Value;
+use crate::vector::Vector;
 
 /// A type that a value can be read as, with [`Row::get`](crate::Row::get).
 ///
@@ -160,6 +162,12 @@ read! {
     YearMonth: ValueRef::YearMonth(interval) => Some(interval);
     Lob: ValueRef::Lob(lob) => Some(lob.clone());
     Cursor: ValueRef::Cursor(cursor) => Some(cursor.clone());
+    Vector: ValueRef::Vector(vector) => Some(vector.clone());
+    Vec<f32>: ValueRef::Vector(vector) => vector.to_f32();
+    Vec<f64>: ValueRef::Vector(vector) => vector.to_f64();
+    Vec<i8>: ValueRef::Vector(Vector::Int8(values)) => Some(values.clone());
+    Object: ValueRef::Object(object) => Some(object.clone());
+    &'r Object: ValueRef::Object(object) => Some(object);
     #[cfg(feature = "decimal")]
     rust_decimal::Decimal: ValueRef::Number(number) => decimal(number);
     #[cfg(feature = "uuid")]

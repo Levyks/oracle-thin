@@ -105,6 +105,11 @@ impl Input {
         Ok(&self.data[self.at - count..self.at])
     }
 
+    /// The next byte, which stays.
+    pub fn peek(&self) -> Result<u8> {
+        self.data.get(self.at).copied().ok_or(Error::Incomplete)
+    }
+
     pub fn skip(&mut self, count: usize) -> Result<()> {
         self.take(count).map(drop)
     }
@@ -283,6 +288,12 @@ impl Output {
     pub fn pointer(&mut self, size: usize) {
         self.u8((size > 0).into());
         self.size(size);
+    }
+
+    /// A value that has a second length in front.
+    pub fn sized_bytes(&mut self, bytes: &[u8]) {
+        self.size(bytes.len());
+        self.bytes(bytes);
     }
 
     /// A value with its length in front.

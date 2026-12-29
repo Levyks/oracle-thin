@@ -5,6 +5,8 @@ use crate::date::{DateTime, Interval, YearMonth};
 use crate::error::{Error, Result};
 use crate::lob::Lob;
 use crate::number::Number;
+use crate::object::{Object, ObjectType};
+use crate::vector::Vector;
 
 /// A type of the database, by the number it has in the protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,13 +26,21 @@ pub enum OracleType {
     BinaryDouble = 101,
     /// A `REF CURSOR`: the rows of a query that a block opened.
     Cursor = 102,
+    /// A type that was made with `CREATE TYPE`, and `XMLTYPE`.
+    Object = 109,
     Clob = 112,
     Blob = 113,
+    /// A file next to the database, which it only reads.
+    Bfile = 114,
     Json = 119,
+    /// Since Oracle 23.
+    Vector = 127,
     Timestamp = 180,
     TimestampTz = 181,
     IntervalYm = 182,
     IntervalDs = 183,
+    /// The address of a row in a table that is organized as an index.
+    Urowid = 208,
     TimestampLtz = 231,
     /// Since Oracle 23.
     Boolean = 252,
@@ -52,13 +62,17 @@ impl OracleType {
             BinaryFloat,
             BinaryDouble,
             Cursor,
+            Object,
             Clob,
             Blob,
+            Bfile,
             Json,
+            Vector,
             Timestamp,
             TimestampTz,
             IntervalYm,
             IntervalDs,
+            Urowid,
             TimestampLtz,
             Boolean,
         ];
@@ -82,8 +96,11 @@ impl OracleType {
                 | Raw
                 | BinaryDouble
                 | Cursor
+                | Object
                 | Clob
                 | Blob
+                | Bfile
+                | Vector
                 | Timestamp
                 | TimestampTz
                 | IntervalDs
@@ -92,8 +109,10 @@ impl OracleType {
         )
     }
 
+    /// Whether its values arrive as the address of something larger, some of them with that.
     pub fn is_lob(self) -> bool {
-        matches!(self, OracleType::Clob | OracleType::Blob | OracleType::Json)
+        use OracleType::*;
+        matches!(self, Clob | Blob | Bfile | Json | Vector)
     }
 }
 
@@ -105,6 +124,8 @@ pub enum Value {
     Null,
     /// NULL as a parameter of a certain type, where a text isn't accepted.
     NullOf(OracleType),
+    /// NULL in place of an object or a collection.
+    NullObject(ObjectType),
     /// The database doesn't tell an empty text from NULL.
     String(String),
     Bytes(Vec<u8>),
@@ -122,10 +143,15 @@ pub enum Value {
     Interval(Interval),
     YearMonth(YearMonth),
     Lob(Lob),
+    Vector(Vector),
+    /// An object, a record or a collection.
+    Object(Object),
     /// Only as a parameter: a place that the statement fills, of a type and with the most
     /// bytes it may have. For `RETURNING ... INTO`, and for the `OUT` parameters of blocks. See
     /// [`Value::out`].
     Out(OracleType, u32),
+    /// The same for an object, a record or a collection.
+    OutObject(ObjectType),
     /// Only as a parameter that a block reads and fills: its value, and the most bytes that the
     /// new one may have. See [`Value::in_out`].
     InOut(Box<Value>, u32),
@@ -135,12 +161,13 @@ pub enum Value {
 }
 
 /// How a parameter is declared to the server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
     pub ty: OracleType,
     pub size: u32,
     /// Its text is sent as UTF-16.
     pub wide: bool,
+    pub object: Option<ObjectType>,
 }
 
 impl Declared {
@@ -148,12 +175,15 @@ impl Declared {
     pub const NULL: Declared = Declared::new(OracleType::Varchar, 32);
 
     pub const fn new(ty: OracleType, size: u32) -> Self {
-        Declared { ty, size, wide: false }
+        Declared { ty, size, wide: false, object: None }
     }
 
     /// Whether values of `other` can be sent after declaring this.
-    pub fn covers(self, other: Declared) -> bool {
-        self.ty == other.ty && self.wide == other.wide && self.size >= other.size
+    pub fn covers(&self, other: &Declared) -> bool {
+        self.ty == other.ty
+            && self.wide == other.wide
+            && self.size >= other.size
+            && self.object == other.object
     }
 }
 
@@ -175,11 +205,11 @@ impl Value {
 
     /// Whether the statement puts something there.
     pub(crate) fn is_filled(&self) -> bool {
-        matches!(self, Value::Out(..) | Value::InOut(..))
+        matches!(self, Value::Out(..) | Value::OutObject(_) | Value::InOut(..))
     }
 
     pub fn is_null(&self) -> bool {
-        matches!(self, Value::Null | Value::NullOf(_))
+        matches!(self, Value::Null | Value::NullOf(_) | Value::NullObject(_))
     }
 
     /// `None` for NULL without a type.
@@ -193,6 +223,15 @@ impl Value {
             4001..=32_767 => 32_767,
             _ => u32::try_from(length).unwrap_or(u32::MAX),
         };
+        let object = match self {
+            Value::NullObject(ty) | Value::OutObject(ty) => Some(ty),
+            Value::Object(object) => Some(object.ty()),
+            _ => None,
+        };
+        if let Some(object) = object {
+            let object = Some(object.clone());
+            return Some(Declared { object, ..Declared::new(OracleType::Object, 1) });
+        }
         let (ty, size) = match self {
             Value::Null => return None,
             Value::NullOf(ty) => (*ty, fixed_size(*ty).unwrap_or(32)),
@@ -207,12 +246,19 @@ impl Value {
             Value::Interval(_) => (OracleType::IntervalDs, 11),
             Value::YearMonth(_) => (OracleType::IntervalYm, 5),
             Value::Lob(lob) => (lob.ty(), 112),
+            Value::Vector(_) => (OracleType::Vector, 0x10_0000),
             Value::Out(ty, size) => (*ty, fixed_size(*ty).unwrap_or(*size)),
             Value::InOut(value, most) => {
-                let Declared { ty, size, .. } = value.declared().unwrap_or(Declared::NULL);
+                let declared = value.declared().unwrap_or(Declared::NULL);
+                if declared.object.is_some() {
+                    return Some(declared);
+                }
+                let Declared { ty, size, .. } = declared;
                 (ty, fixed_size(ty).unwrap_or(size.max(*most)))
             }
             Value::Cursor(_) => (OracleType::Cursor, 4),
+            // They were dealt with before.
+            Value::NullObject(_) | Value::Object(_) | Value::OutObject(_) => return None,
         };
         Some(Declared::new(ty, size))
     }
@@ -254,7 +300,8 @@ fn fixed_size(ty: OracleType) -> Option<u32> {
         OracleType::IntervalDs => 11,
         OracleType::IntervalYm => 5,
         OracleType::TimestampTz => 13,
-        OracleType::Clob | OracleType::Blob => 112,
+        OracleType::Clob | OracleType::Blob | OracleType::Bfile => 112,
+        OracleType::Vector => 0x10_0000,
         OracleType::Boolean | OracleType::Cursor => 4,
         _ => return None,
     })
@@ -267,7 +314,9 @@ pub fn declare(rows: &[Cow<'_, [Value]>], index: usize) -> Result<Option<Declare
     for value in rows.iter().filter_map(|row| row.get(index)?.declared()) {
         match &mut declared {
             None => declared = Some(value),
-            Some(first) if first.ty == value.ty => first.size = first.size.max(value.size),
+            Some(first) if first.ty == value.ty && first.object == value.object => {
+                first.size = first.size.max(value.size);
+            }
             Some(first) => {
                 let number = index + 1;
                 let message = format!(
@@ -316,6 +365,13 @@ from!(
     YearMonth: v => Value::YearMonth(v),
     Lob: v => Value::Lob(v),
     DateTime: v => Value::Timestamp(v),
+    Object: v => Value::Object(v),
+    Vector: v => Value::Vector(v),
+    Vec<f32>: v => Value::Vector(Vector::Float32(v)),
+    Vec<f64>: v => Value::Vector(Vector::Float64(v)),
+    Vec<i8>: v => Value::Vector(Vector::Int8(v)),
+    &[f32]: v => Value::Vector(Vector::Float32(v.to_vec())),
+    &[f64]: v => Value::Vector(Vector::Float64(v.to_vec())),
 );
 impl<T: Into<Value>> From<Option<T>> for Value {
     fn from(value: Option<T>) -> Self {
@@ -340,9 +396,26 @@ pub struct ColumnInfo {
     pub(crate) national: bool,
     /// A LOB that arrives with all of its contents, as a `LONG` does.
     pub(crate) whole: bool,
+    pub(crate) object: Option<ColumnObject>,
+}
+
+/// What is known of the type of an object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnObject {
+    /// Its schema and name.
+    Named(String, String),
+    Known(ObjectType),
 }
 
 impl ColumnInfo {
+    /// The name of the type of an object, with its schema.
+    pub fn type_name(&self) -> Option<String> {
+        self.object.as_ref().map(|object| match object {
+            ColumnObject::Named(schema, name) => format!("{schema}.{name}"),
+            ColumnObject::Known(ty) => ty.name().to_owned(),
+        })
+    }
+
     /// Whether its values may be of any length, and have something after them.
     pub(crate) fn is_long(&self) -> bool {
         self.whole || matches!(self.oracle_type, OracleType::Long | OracleType::LongRaw)
@@ -354,6 +427,10 @@ impl ColumnInfo {
         let ty = self.oracle_type;
         self.size > 0
             && !self.whole
-            && !matches!(ty, Long | LongRaw | Rowid | Clob | Blob | Json | OracleType::Cursor)
+            && !ty.is_lob()
+            && !matches!(
+                ty,
+                Long | LongRaw | Rowid | Urowid | OracleType::Object | OracleType::Cursor
+            )
     }
 }

@@ -159,17 +159,20 @@ impl Execute<'_> {
         out.zeros(4);
 
         for column in defines {
-            let ty = match column.oracle_type {
+            let mut ty = match column.oracle_type {
                 // Version 11 doesn't know this of a `LONG`.
                 OracleType::Clob if column.whole => Declared::new(OracleType::Varchar, MOST_LONG),
                 OracleType::Blob if column.whole => Declared::new(OracleType::LongRaw, MOST_LONG),
                 ty => Declared::new(ty, column.size),
             };
             let lob = if ty.ty.is_lob() { column.size } else { 0 };
-            declare(out, caps, Declared { wide: column.national, ..ty }, lob);
+            ty.wide = column.national;
+            declare(out, caps, &ty, lob);
         }
         for param in binds {
-            declare(out, caps, self.declared[*param], 0);
+            let declared = &self.declared[*param];
+            let is_vector = declared.ty == OracleType::Vector;
+            declare(out, caps, declared, if is_vector { declared.size } else { 0 });
         }
         if binds.is_empty() { Ok(()) } else { self.write_rows(out, caps) }
     }
@@ -195,13 +198,14 @@ impl Execute<'_> {
         // The longest values have to be the last ones.
         let is_long = |param: usize| {
             self.parsed.kind != StatementKind::PlSql
+                && matches!(self.declared[param].ty, OracleType::Varchar | OracleType::Raw)
                 && self.declared[param].size > caps.longest_text
         };
         for row in self.rows {
             out.u8(message::ROW_DATA);
             for long in [false, true] {
                 for param in sent.iter().filter(|param| is_long(**param) == long) {
-                    let declared = self.declared[*param];
+                    let declared = &self.declared[*param];
                     match &row[*param] {
                         Value::String(text) if declared.wide => {
                             let units = text.encode_utf16().flat_map(u16::to_be_bytes);
@@ -218,19 +222,26 @@ impl Execute<'_> {
 
 /// Tells the type of a parameter, or the one a column should arrive as. `with_locator` is how
 /// much of a LOB comes together with its locator.
-fn declare(out: &mut Output, caps: &Capabilities, declared: Declared, with_locator: u32) {
+fn declare(out: &mut Output, caps: &Capabilities, declared: &Declared, with_locator: u32) {
     const HAS_INDICATOR: u8 = 1;
     const PREFETCH: u32 = 0x200_0000;
-    let Declared { ty, size, wide } = declared;
+    let Declared { ty, size, wide, object } = declared;
+    let (ty, size) = (*ty, *size);
     out.u8(ty as u8);
     out.u8(HAS_INDICATOR);
     // Precision and scale.
     out.zeros(2);
     out.number(if ty.is_lob() { size.max(112) } else { size });
     out.zeros(1);
-    out.number(if ty.is_lob() { PREFETCH } else { 0 });
-    // The name and version of an object type.
-    out.zeros(2);
+    let comes_with_more = ty.is_lob() && ty != OracleType::Bfile;
+    out.number(if comes_with_more { PREFETCH } else { 0 });
+    match object {
+        Some(object) => {
+            out.sized_bytes(object.id());
+            out.number(object.version());
+        }
+        None => out.zeros(2),
+    }
     out.number(if ty.is_text() { UTF8 } else { 0 });
     out.u8(match (ty.is_text(), wide) {
         (false, _) => 0,
@@ -243,6 +254,8 @@ fn declare(out: &mut Output, caps: &Capabilities, declared: Declared, with_locat
     }
 }
 
+const TOP_LEVEL: u32 = 1;
+
 fn write_value(out: &mut Output, value: &Value, ty: OracleType) -> Result<()> {
     match value {
         Value::InOut(value, _) => return write_value(out, value, ty),
@@ -250,6 +263,32 @@ fn write_value(out: &mut Output, value: &Value, ty: OracleType) -> Result<()> {
             return Err(Error::Data("a cursor can't be sent back to the server".to_owned()));
         }
         // It has two bytes elsewhere.
+        // Nothing of an object, which is on the highest level.
+        Value::NullObject(_) | Value::OutObject(_) => {
+            out.zeros(5);
+            out.number(TOP_LEVEL);
+        }
+        Value::Object(object) => {
+            /// What follows is an id, and something that is the same for all of them.
+            const ID: [u8; 4] = [0, 34, 0x02, 0x08];
+            const REST: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+            let image = object.to_image()?;
+            out.sized_bytes(&[&ID[..], object.ty().id(), &REST].concat());
+            out.zeros(3);
+            out.size(image.len());
+            out.number(TOP_LEVEL);
+            out.bytes(&image);
+        }
+        Value::Vector(vector) => {
+            // It is sent as the contents of a LOB that is nowhere.
+            const LOCATOR: [u8; 11] = [40, 0, 38, 0, 4, 0x61, 0x08, 0, 0, 0, 1];
+            let bytes = vector.to_bytes()?;
+            out.number(40u32);
+            out.raw(&LOCATOR);
+            out.raw(&(bytes.len() as u64).to_be_bytes());
+            out.zeros(22);
+            out.bytes(&bytes);
+        }
         Value::Null | Value::NullOf(_) | Value::Out(..) if ty == OracleType::Boolean => {
             out.raw(&[0xfd, 1]);
         }
@@ -290,13 +329,24 @@ fn write_value(out: &mut Output, value: &Value, ty: OracleType) -> Result<()> {
 
 /// The bytes sort as the numbers do: the sign is the other way round, and negative numbers
 /// have every bit changed. Oracle compares them as they are, so what is equal needs one form.
-fn float_bytes(number: f64) -> [u8; 8] {
+pub fn float_bytes(number: f64) -> [u8; 8] {
     let bits = match number {
         0.0 => 0.0_f64.to_bits(),
         n if n.is_nan() => 0x7ff8 << 48,
         n => n.to_bits(),
     };
     let bits = if bits >> 63 == 0 { bits | 1 << 63 } else { !bits };
+    bits.to_be_bytes()
+}
+
+/// The same for the shorter ones.
+pub fn float32_bytes(number: f32) -> [u8; 4] {
+    let bits = match number {
+        0.0 => 0.0_f32.to_bits(),
+        n if n.is_nan() => 0x7fc0 << 16,
+        n => n.to_bits(),
+    };
+    let bits = if bits >> 31 == 0 { bits | 1 << 31 } else { !bits };
     bits.to_be_bytes()
 }
 

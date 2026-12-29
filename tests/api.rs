@@ -311,7 +311,7 @@ async fn cursors() {
                 // Both at the same time.
                 let row = b.next().await.unwrap().unwrap();
                 let lob = row.get::<Lob>("body").unwrap();
-                assert_eq!((lob.size(), row.get::<i64>("id").unwrap()), (3000, 1));
+                assert_eq!((lob.size(), row.get::<i64>("id").unwrap()), (Some(3000), 1));
                 if i == 120 {
                     let text = connection.read_lob(&lob).await.unwrap();
                     assert_eq!(text.as_str().unwrap().chars().count(), 3000);
@@ -329,6 +329,22 @@ async fn cursors() {
     let mut rows = inline.fetch_cursor(result.output::<Cursor>(1).unwrap());
     let long = rows.next().await.unwrap().unwrap().get::<String>("body").unwrap();
     assert_eq!(long.chars().count(), 3000);
+
+    // With a NULL in it, which some servers don't expect.
+    let nulls =
+        "BEGIN OPEN :1 FOR SELECT CASE WHEN MOD(LEVEL, 3) = 0 THEN LEVEL END AS id, NULL AS a,
+                     CAST(NULL AS DATE) AS b FROM dual CONNECT BY LEVEL <= 300; END;";
+    let result = connection.execute(nulls, (cursor(),)).await.unwrap();
+    let mut rows = connection.fetch_cursor(result.output::<Cursor>(0).unwrap());
+    for i in 1..=300 {
+        let row = rows.next().await.unwrap().unwrap();
+        let expected = (i % 3 == 0).then_some(i);
+        assert_eq!(
+            row.read::<(Option<i64>, Option<String>, Option<DateTime>)>().unwrap(),
+            (expected, None, None)
+        );
+    }
+    assert!(rows.next().await.unwrap().is_none());
 
     // One that nobody opened, one from elsewhere, and one in a query.
     let result = connection.execute("BEGIN :1 := NULL; END;", (cursor(),)).await;

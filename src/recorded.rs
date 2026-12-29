@@ -152,7 +152,7 @@ async fn record() {
             (id as i64).into(),
             text(20),
             text(25),
-            vec![7; 100 * id].into(),
+            vec![7_u8; 100 * id].into(),
             format!("{{\"a\":[1.5,-2,true,null,\"{}\"],\"b\":{{\"c\":\"d\"}}}}", "é".repeat(id))
                 .into(),
             text(30),
@@ -217,7 +217,7 @@ fn read(mut reply: Reply, pieces: &[&[u8]]) -> Result<Reply> {
 
 fn places(values: &[Value]) -> Vec<ColumnInfo> {
     let place = |(i, value): (usize, &Value)| {
-        crate::connection::place(i, value.declared().expect("it has a type"))
+        crate::connection::place(i, &value.declared().expect("it has a type"))
     };
     values.iter().enumerate().map(place).collect()
 }
@@ -352,9 +352,9 @@ fn what_was_recorded() {
         let json = r#"{"a":[1.5,-2,true,null,"é"],"b":{"c":"d"}}"#;
         assert_eq!(lobs[1].get::<&str>(3).unwrap(), json);
         let locators = rows("locators");
-        assert_eq!(locators[3].get::<Lob>(1).unwrap().size(), 75 * 5);
-        assert_eq!(locators[3].get::<Lob>(2).unwrap().size(), 300);
-        assert_eq!(locators[0].get::<Option<Lob>>(1).unwrap().map(|lob| lob.size()), None);
+        assert_eq!(locators[3].get::<Lob>(1).unwrap().size(), Some(75 * 5));
+        assert_eq!(locators[3].get::<Lob>(2).unwrap().size(), Some(300));
+        assert_eq!(locators[0].get::<Option<Lob>>(1).unwrap().is_none(), true);
         assert_eq!(rows("long")[2].get::<&str>(1).unwrap(), "aé€😀".repeat(60));
         let returned = find("returned");
         assert_eq!(returned.outputs[1][3].as_str(), Some(&*"aé€😀".repeat(60)));

@@ -8,8 +8,10 @@ use crate::date::{DateTime, Interval, YearMonth};
 use crate::error::{Error, Result};
 use crate::lob::Lob;
 use crate::number::Number;
+use crate::object::{Image, Object};
 use crate::request::read_float;
 use crate::value::{ColumnInfo, OracleType, Value};
+use crate::vector::Vector;
 
 /// A value that belongs to somebody else, such as to a [`Row`]. Reading one copies nothing.
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +32,8 @@ pub enum ValueRef<'r> {
     Interval(Interval),
     YearMonth(YearMonth),
     Lob(&'r Lob),
+    Vector(&'r Vector),
+    Object(&'r Object),
     Cursor(&'r Cursor),
 }
 
@@ -68,6 +72,8 @@ impl<'r> ValueRef<'r> {
             ValueRef::Interval(interval) => Value::Interval(interval),
             ValueRef::YearMonth(interval) => Value::YearMonth(interval),
             ValueRef::Lob(lob) => Value::Lob(lob.clone()),
+            ValueRef::Vector(vector) => Value::Vector(vector.clone()),
+            ValueRef::Object(object) => Value::Object(object.clone()),
             ValueRef::Cursor(cursor) => Value::Cursor(cursor.clone()),
         }
     }
@@ -105,7 +111,11 @@ impl<'r> From<&'r Value> for ValueRef<'r> {
     /// A place for something that a statement fills is NULL.
     fn from(value: &'r Value) -> Self {
         match value {
-            Value::Null | Value::NullOf(_) | Value::Out(..) => ValueRef::Null,
+            Value::Null
+            | Value::NullOf(_)
+            | Value::NullObject(_)
+            | Value::Out(..)
+            | Value::OutObject(_) => ValueRef::Null,
             Value::String(text) => ValueRef::String(text),
             Value::Bytes(bytes) => ValueRef::Bytes(bytes),
             Value::Integer(number) => ValueRef::Number((*number).into()),
@@ -117,6 +127,8 @@ impl<'r> From<&'r Value> for ValueRef<'r> {
             Value::Interval(interval) => ValueRef::Interval(*interval),
             Value::YearMonth(interval) => ValueRef::YearMonth(*interval),
             Value::Lob(lob) => ValueRef::Lob(lob),
+            Value::Vector(vector) => ValueRef::Vector(vector),
+            Value::Object(object) => ValueRef::Object(object),
             Value::Cursor(cursor) => ValueRef::Cursor(cursor),
             Value::InOut(value, _) => (&**value).into(),
         }
@@ -156,6 +168,8 @@ pub(crate) struct Page {
     /// How many minutes the zone of the database is ahead of UTC. A `TIMESTAMP WITH LOCAL TIME
     /// ZONE` is in that one.
     pub zone: i16,
+    /// Which of the `others` will be an object, once its type is known.
+    pub images: Vec<(usize, Image)>,
 }
 
 impl Page {
@@ -181,6 +195,13 @@ impl Page {
                 Cell { start, length: Cell::OTHER }
             }
         });
+    }
+
+    pub fn push_image(&mut self, image: Image) {
+        let start = self.others.len() as u32;
+        self.images.push((self.others.len(), image));
+        self.others.push(Value::Null);
+        self.cells.push(Cell { start, length: Cell::OTHER });
     }
 
     fn value(&self, row: usize, column: usize) -> Result<ValueRef<'_>> {

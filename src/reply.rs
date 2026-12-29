@@ -7,9 +7,11 @@ use crate::buffer::{Input, Length, text};
 use crate::capabilities::Capabilities;
 use crate::error::{Error, OracleError, Result};
 use crate::lob::{Lob, Operation};
+use crate::object::{Image, ObjectType};
 use crate::oson;
 use crate::row::{Cell, Page, Row, ValueRef};
-use crate::value::{ColumnInfo, OracleType, Value};
+use crate::value::{ColumnInfo, ColumnObject, OracleType, Value};
+use crate::vector::Vector;
 use crate::wire::Response;
 
 /// The parts that calls and answers have.
@@ -74,8 +76,9 @@ pub enum Way {
 impl Way {
     pub fn of(value: &Value) -> Self {
         match value {
-            // Opening a cursor reads the variable too, to see whether it has one already.
-            Value::Out(OracleType::Cursor, _) => Way::InOut,
+            // Opening a cursor reads the variable too, to see whether it has one already. And setting
+            // an attribute reads the object.
+            Value::Out(OracleType::Cursor, _) | Value::OutObject(_) => Way::InOut,
             Value::Out(..) => Way::Out,
             Value::InOut(..) => Way::InOut,
             _ => Way::In,
@@ -117,9 +120,14 @@ pub struct Reply {
     pub before: Option<Row>,
     /// For each place, what was put there.
     pub outputs: Vec<Vec<Value>>,
+    /// Which of them will be an object, once its type is known: the place, and which value of it.
+    pub images: Vec<(usize, usize, Image)>,
     pub pairs: Vec<(String, String, u32)>,
     pub lob_data: Vec<u8>,
     pub locator: Vec<u8>,
+    /// What was asked about a LOB: how much, and whether it is so.
+    pub amount: u64,
+    pub is: bool,
     pub end: End,
     /// How many bytes it had.
     pub size: usize,
@@ -132,6 +140,8 @@ pub struct Reply {
     long: Option<Range<usize>>,
     /// The LOB that is arriving.
     lob: Option<PartialLob>,
+    /// The type of the object that is arriving.
+    object: Option<Vec<u8>>,
     /// More of [`lob_data`](Self::lob_data) follows.
     reads_lob: bool,
     /// The server gave up after some rows.
@@ -145,11 +155,12 @@ enum Found {
     /// It can stay where it is, for whoever knows its type.
     Here(Range<usize>),
     Other(Value),
+    Object(Image),
 }
 
 #[derive(Clone, Debug)]
 struct PartialLob {
-    size: u64,
+    size: Option<u64>,
     /// Where its contents are, when all of them are here.
     data: Option<Range<usize>>,
 }
@@ -188,6 +199,7 @@ impl Response for Reply {
 
     fn restart(&mut self) {
         (self.row, self.long, self.lob, self.changed) = (None, None, None, None);
+        self.object = None;
         self.reads_lob = false;
         self.cut |= self.rows > 0;
         // What they were in is gone.
@@ -228,9 +240,12 @@ impl Reply {
             rows: 0,
             before: None,
             outputs: vec![Vec::new(); places],
+            images: Vec::new(),
             pairs: Vec::new(),
             lob_data: Vec::new(),
             locator: Vec::new(),
+            amount: 0,
+            is: false,
             end: End::default(),
             size: 0,
             flushes: false,
@@ -238,8 +253,20 @@ impl Reply {
             row: None,
             long: None,
             lob: None,
+            object: None,
             reads_lob: false,
             cut: false,
+        }
+    }
+
+    /// The type of an object that a statement puts into a place.
+    pub fn place_type(&self, place: usize) -> Option<ObjectType> {
+        let (Asked::Returned(places) | Asked::Filled { places, .. }) = &self.asked else {
+            return None;
+        };
+        match places.get(place)?.object.as_ref()? {
+            ColumnObject::Known(ty) => Some(ty.clone()),
+            ColumnObject::Named(..) => None,
         }
     }
 
@@ -330,7 +357,10 @@ impl Reply {
                 }
                 self.pairs = pairs;
             }
-            Asked::Lob { operation, locator } => self.locator = operation.read(input, *locator)?,
+            Asked::Lob { operation, locator } => {
+                let answer = operation.read(input, *locator)?;
+                (self.locator, self.amount, self.is) = answer;
+            }
             _ => {
                 let count = input.size()?;
                 input.skip_numbers(count)?;
@@ -471,6 +501,7 @@ impl Reply {
                 match row.value.take() {
                     Some(Found::Here(part)) => self.page.cells.push(cell(part)?),
                     Some(Found::Other(value)) => self.page.push_other(value),
+                    Some(Found::Object(image)) => self.page.push_image(image),
                     Some(Found::Null) | None => self.page.cells.push(Cell::NULL),
                 }
             } else if let Some(before) = self.page.cells.len().checked_sub(columns.len()) {
@@ -517,11 +548,16 @@ impl Reply {
                     let message = format!("a value of {size} bytes doesn't fit in {most} bytes");
                     return Err(Error::Data(message));
                 }
+                let count = self.outputs[row.places].len();
                 self.outputs[row.places].push(match value {
                     // This is how a Boolean says that it is NULL.
                     _ if size < 0 => Value::Null,
                     Found::Null => Value::Null,
                     Found::Other(value) => value,
+                    Found::Object(image) => {
+                        self.images.push((row.places, count, image));
+                        Value::Null
+                    }
                     Found::Here(part) => {
                         ValueRef::decode(place.oracle_type, input.part(part))?.to_value()
                     }
@@ -542,11 +578,17 @@ impl Reply {
 
     /// Reads one value of a column, or of a place that was filled.
     fn value(&mut self, column: &ColumnInfo, input: &mut Input) -> Result<Found> {
-        use OracleType::{Cursor, Rowid};
+        use OracleType::{Cursor, Object, Rowid, Urowid};
 
         let ty = column.oracle_type;
         if ty.is_lob() && !column.whole {
             return self.lob_value(column, input);
+        }
+        if ty == Object {
+            return self.object_value(input);
+        }
+        if ty == Urowid {
+            return urowid(input);
         }
         if column.size == 0 && !column.is_long() {
             return Ok(Found::Null);
@@ -574,8 +616,37 @@ impl Reply {
         }
     }
 
+    /// Reads or goes on with an object, which only makes sense together with its type.
+    fn object_value(&mut self, input: &mut Input) -> Result<Found> {
+        let id = match self.object.take() {
+            Some(id) => id,
+            None => {
+                let id = input.sized_bytes()?.unwrap_or_default();
+                // The one of this object, and a moment.
+                input.sized_bytes()?;
+                input.sized_bytes()?;
+                input.skip_numbers(1)?;
+                let size = input.size()?;
+                input.skip_numbers(1)?;
+                if size == 0 {
+                    return Ok(Found::Null);
+                }
+                input.mark();
+                id
+            }
+        };
+        match self.bytes(input) {
+            Ok(None) => Ok(Found::Null),
+            Ok(Some(part)) => Ok(Found::Object(Image { id, bytes: input.part(part).to_vec() })),
+            Err(e) => {
+                self.object = Some(id);
+                Err(e)
+            }
+        }
+    }
+
     /// Reads or goes on with a LOB: a locator, which stands for all of it. Before that comes what is
-    /// in it, for a JSON.
+    /// in it, for a JSON or a vector.
     fn lob_value(&mut self, column: &ColumnInfo, input: &mut Input) -> Result<Found> {
         let ty = column.oracle_type;
         let mut lob = match self.lob.take() {
@@ -584,8 +655,11 @@ impl Reply {
                 if input.size()? == 0 {
                     return Ok(Found::Null);
                 }
-                let size = input.number()?;
-                input.skip_numbers(1)?;
+                let mut size = None;
+                if ty != OracleType::Bfile {
+                    size = Some(input.number()?);
+                    input.skip_numbers(1)?;
+                }
                 input.mark();
                 PartialLob { size, data: None }
             }
@@ -603,12 +677,15 @@ impl Reply {
         lob: &mut PartialLob,
         input: &mut Input,
     ) -> Result<Found> {
-        if ty == OracleType::Json && lob.data.is_none() {
+        if matches!(ty, OracleType::Json | OracleType::Vector) && lob.data.is_none() {
             lob.data = Some(self.bytes(input)?.unwrap_or(0..0));
             input.mark();
         }
         let locator = input.bytes()?.unwrap_or_default();
         Ok(Found::Other(match lob.data.take() {
+            Some(data) if ty == OracleType::Vector => {
+                Value::Vector(Vector::from_bytes(input.part(data))?)
+            }
             Some(data) => Value::String(oson::to_text(input.part(data))?),
             None => Value::Lob(Lob { locator: locator.into(), ty, size: lob.size }),
         }))
@@ -746,7 +823,7 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
     let (precision, scale) = (input.u8()? as i8, input.u8()? as i8);
     let size = input.number()? as u32;
     input.skip_numbers(2)?;
-    let object = input.sized_bytes()?;
+    input.sized_bytes()?;
     input.skip_numbers(2)?;
     let national = input.u8()? == 2;
     input.skip_numbers(1)?;
@@ -783,12 +860,7 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
     let known = OracleType::from_number(number).filter(|ty| *ty != OracleType::Cursor);
     let oracle_type = known.ok_or_else(|| {
         let ty = match number {
-            _ if object.is_some() && !type_name.is_empty() => format!("{schema}.{type_name}"),
             102 => "CURSOR".to_owned(),
-            114 => "BFILE".to_owned(),
-            127 => "VECTOR".to_owned(),
-            // Also the `ROWID` of a table that is organized as an index.
-            208 => "UROWID".to_owned(),
             other => format!("number {other}"),
         };
         let message = format!(
@@ -796,7 +868,19 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
         );
         Error::Data(message)
     })?;
-    Ok(ColumnInfo { name, oracle_type, precision, scale, nullable, size, national, whole: false })
+    let object =
+        (oracle_type == OracleType::Object).then(|| ColumnObject::Named(schema, type_name));
+    Ok(ColumnInfo {
+        name,
+        oracle_type,
+        precision,
+        scale,
+        nullable,
+        size,
+        national,
+        whole: false,
+        object,
+    })
 }
 
 /// Turns a text in UTF-16 that arrived into UTF-8. Most are plain, and those fit where they are.
@@ -833,9 +917,10 @@ pub fn utf16(bytes: &[u8]) -> Result<String> {
     Ok(text)
 }
 
+const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 /// A row's address, in the 18 letters that Oracle writes it with.
 fn rowid(input: &mut Input) -> Result<Found> {
-    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if input.length()?.is_none() {
         return Ok(Found::Null);
     }
@@ -844,10 +929,40 @@ fn rowid(input: &mut Input) -> Result<Found> {
     input.skip(1)?;
     let block = input.number()?;
     let slot = input.number()?;
+    Ok(Found::Other(Value::String(physical(object, file, block, slot))))
+}
+
+fn physical(object: u64, file: u64, block: u64, slot: u64) -> String {
     let mut text = String::with_capacity(18);
     for (number, length) in [(object, 6), (file, 3), (block, 6), (slot, 3)] {
         for i in (0..length).rev() {
             text.push(LETTERS[(number >> (6 * i) & 63) as usize].into());
+        }
+    }
+    text
+}
+
+/// The same for a row that is found by its key, whose address has any length.
+fn urowid(input: &mut Input) -> Result<Found> {
+    const PHYSICAL: u8 = 1;
+    // Its length comes twice.
+    if input.bytes()?.is_none() {
+        return Ok(Found::Null);
+    }
+    let bytes = input.bytes()?.unwrap_or_default();
+    let (first, rest) = bytes.split_first().ok_or(Error::Incomplete)?;
+    if let ([a, b, c, d, e, f, g, h, i, j, k, l], &PHYSICAL) = (rest, first) {
+        let number = |bytes: &[u8]| bytes.iter().fold(0, |sum, b| sum << 8 | u64::from(*b));
+        let [object, file] = [number(&[*a, *b, *c, *d]), number(&[*e, *f])];
+        let [block, slot] = [number(&[*g, *h, *i, *j]), number(&[*k, *l])];
+        return Ok(Found::Other(Value::String(physical(object, file, block, slot))));
+    }
+    let mut text = String::with_capacity(1 + rest.len().div_ceil(3) * 4);
+    text.push('*');
+    for part in rest.chunks(3) {
+        let bits = part.iter().fold(0, |sum, b| sum << 8 | u32::from(*b)) << (8 * (3 - part.len()));
+        for i in 0..=part.len() {
+            text.push(LETTERS[(bits >> (18 - 6 * i) & 63) as usize].into());
         }
     }
     Ok(Found::Other(Value::String(text)))

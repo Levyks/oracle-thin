@@ -10,7 +10,7 @@ use crate::value::OracleType;
 pub struct Lob {
     pub(crate) locator: Arc<[u8]>,
     pub(crate) ty: OracleType,
-    pub(crate) size: u64,
+    pub(crate) size: Option<u64>,
 }
 
 impl std::fmt::Debug for Lob {
@@ -23,14 +23,15 @@ impl std::fmt::Debug for Lob {
 }
 
 impl Lob {
-    /// `Clob` or `Blob`.
+    /// `Clob`, `Blob` or `Bfile`.
     pub fn ty(&self) -> OracleType {
         self.ty
     }
 
     /// Its size when it was read: characters of a `CLOB`, as UTF-16 counts them, or bytes of a
-    /// `BLOB`.
-    pub fn size(&self) -> u64 {
+    /// `BLOB`. The server doesn't say it of a `BFILE`, and of one that is a part of an object. For
+    /// them, there is [`Connection::lob_size`](crate::Connection::lob_size).
+    pub fn size(&self) -> Option<u64> {
         self.size
     }
 
@@ -50,16 +51,30 @@ impl Lob {
 /// Something to do with a LOB.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Operation {
-    Read { offset: u64, amount: u64 },
-    Write { offset: u64 },
+    Read {
+        offset: u64,
+        amount: u64,
+    },
+    Write {
+        offset: u64,
+    },
     CreateTemporary(OracleType),
     FreeTemporary,
+    Size,
+    Trim {
+        size: u64,
+    },
+    /// A file has to be open while it is read.
+    OpenFile,
+    CloseFile,
+    FileExists,
 }
 
 impl Operation {
     /// Whether the message has an amount, and so has the answer.
     pub fn has_amount(self) -> bool {
-        matches!(self, Operation::Read { .. } | Operation::CreateTemporary(_))
+        use Operation::*;
+        matches!(self, Read { .. } | CreateTemporary(_) | Size | Trim { .. } | OpenFile)
     }
 
     /// `locator` is only 40 zeros for a new one.
@@ -67,6 +82,8 @@ impl Operation {
         let creates = matches!(self, Operation::CreateTemporary(_));
         /// Until the session ends, or somebody frees it.
         const SESSION: u64 = 10;
+        const ONLY_READS: u64 = 11;
+        let asks = self == Operation::FileExists;
         let (code, source, target, amount): (u32, u64, u64, u64) = match self {
             Operation::Read { offset, amount } => (0x2, offset, 0, amount),
             Operation::Write { offset } => (0x40, offset, 0, 0),
@@ -74,6 +91,11 @@ impl Operation {
                 (0x110, (ty == OracleType::Clob).into(), ty as u64, SESSION)
             }
             Operation::FreeTemporary => (0x111, 0, 0, 0),
+            Operation::Size => (0x1, 0, 0, 0),
+            Operation::Trim { size } => (0x20, 0, 0, size),
+            Operation::OpenFile => (0x100, 0, 0, ONLY_READS),
+            Operation::CloseFile => (0x200, 0, 0, 0),
+            Operation::FileExists => (0x800, 0, 0, 0),
         };
         out.pointer(locator.len());
         out.u8(0);
@@ -83,7 +105,7 @@ impl Operation {
         out.number(0u32);
         out.u8(creates.into());
         out.u8(0);
-        out.u8(creates.into());
+        out.u8((creates || asks).into());
         out.number(code);
         out.u8(0);
         out.u8(0);
@@ -104,17 +126,17 @@ impl Operation {
         }
     }
 
-    /// Reads what an answer has about it. Returns the locator, which may have changed.
-    pub fn read(self, input: &mut Input, locator: usize) -> Result<Vec<u8>> {
+    /// Reads what an answer has about it. Returns the locator, which may have changed, an amount, and
+    /// whether what was asked is so.
+    pub fn read(self, input: &mut Input, locator: usize) -> Result<(Vec<u8>, u64, bool)> {
         let locator = input.take(locator)?.to_vec();
         if matches!(self, Operation::CreateTemporary(_)) {
             // The character set, and flags.
             input.skip_numbers(1)?;
             input.skip(1)?;
         }
-        if self.has_amount() {
-            input.skip_numbers(1)?;
-        }
-        Ok(locator)
+        let amount = if self.has_amount() { input.number()? } else { 0 };
+        let is = self == Operation::FileExists && input.u8()? > 0;
+        Ok((locator, amount, is))
     }
 }
