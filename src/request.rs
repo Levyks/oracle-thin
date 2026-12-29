@@ -220,7 +220,7 @@ impl Execute<'_> {
                 ty => Declared::new(ty, column.size),
             };
             let lob = if ty.ty.is_lob() { column.size } else { 0 };
-            ty.wide = column.national;
+            ty.wide = column.wide;
             declare(out, caps, &ty, lob);
         }
         for param in binds {

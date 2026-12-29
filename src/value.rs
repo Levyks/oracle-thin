@@ -396,8 +396,11 @@ pub struct ColumnInfo {
     pub annotations: Vec<(String, String)>,
     /// In bytes. 0 for a column that is always NULL.
     pub size: u32,
-    /// Its text is in the character set for `NCHAR`.
-    pub(crate) national: bool,
+    /// Whether it is an `NVARCHAR2`, `NCHAR` or `NCLOB`, which have the same
+    /// [`oracle_type`](Self::oracle_type) as a `VARCHAR2`, `CHAR` or `CLOB`.
+    pub national: bool,
+    /// Its text arrives in the character set for `NCHAR`, which can be asked for others too.
+    pub(crate) wide: bool,
     /// A LOB that arrives with all of its contents, as a `LONG` does.
     pub(crate) whole: bool,
     pub(crate) object: Option<ColumnObject>,

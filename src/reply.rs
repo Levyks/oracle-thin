@@ -577,7 +577,7 @@ impl Reply {
 
     /// Whether its text is in UTF-16.
     fn is_wide(&self, column: &ColumnInfo) -> bool {
-        column.national && self.caps.national_utf16
+        column.wide && self.caps.national_utf16
     }
 
     /// Reads one value of a column, or of a place that was filled.
@@ -887,6 +887,7 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
         annotations,
         size,
         national,
+        wide: national,
         whole: false,
         object,
     })

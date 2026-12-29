@@ -1511,7 +1511,7 @@ pub(crate) fn defined(
         OracleType::Clob => ColumnInfo {
             size: 0,
             whole: inline_lobs,
-            national: column.national || caps.breaks_letters(),
+            wide: column.national || caps.breaks_letters(),
             ..column
         },
         OracleType::Blob => ColumnInfo { size: 0, whole: inline_lobs, ..column },
@@ -1532,6 +1532,7 @@ pub(crate) fn place(param: usize, declared: &Declared) -> ColumnInfo {
         // A locator comes without a part of what it is for.
         size: if declared.ty.is_lob() { 0 } else { declared.size },
         national: false,
+        wide: false,
         whole: false,
         object: declared.object.clone().map(ColumnObject::Known),
     }

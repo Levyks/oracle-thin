@@ -731,3 +731,26 @@ async fn unusual_calls() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn national_columns() {
+    let columns = "a VARCHAR2(5), b NVARCHAR2(5), c CHAR(5), d NCHAR(5), e CLOB, f NCLOB";
+    for inline in [false, true] {
+        let connection = Connection::connect_with(common::config().inline_lobs(inline)).await;
+        with_table(connection.unwrap(), columns, async |connection, table| {
+            let insert = format!("INSERT INTO {table} VALUES ('a', 'a', 'a', 'a', 'a', 'a')");
+            connection.execute(&insert, ()).await.unwrap();
+            // The second time, the statement is known already.
+            for _ in 0..2 {
+                let sql = format!("SELECT * FROM {table}");
+                let row = connection.query_one(&sql, ()).await.unwrap();
+                let national: Vec<_> = row.columns().iter().map(|c| c.national).collect();
+                assert_eq!(national, [false, true, false, true, false, true]);
+                let types: Vec<_> = row.columns().iter().map(|c| c.oracle_type).collect();
+                assert_eq!([types[0], types[2], types[4]], [types[1], types[3], types[5]]);
+            }
+            connection.commit().await.unwrap();
+        })
+        .await;
+    }
+}
