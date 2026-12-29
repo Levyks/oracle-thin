@@ -145,12 +145,21 @@ impl Execute<'_> {
         out.zeros(4);
 
         for column in defines {
-            let ty = Declared { ty: column.oracle_type, size: column.size };
+            let ty = match column.oracle_type {
+                // Version 11 doesn't know this of a `LONG`.
+                OracleType::Clob if column.whole => {
+                    Declared::new(OracleType::Varchar, MOST_LONG)
+                }
+                OracleType::Blob if column.whole => {
+                    Declared::new(OracleType::LongRaw, MOST_LONG)
+                }
+                ty => Declared::new(ty, column.size),
+            };
             let lob = if ty.ty.is_lob() { column.size } else { 0 };
-            declare(out, caps, ty, column.national, lob);
+            declare(out, caps, Declared { wide: column.national, ..ty }, lob);
         }
         for param in binds {
-            declare(out, caps, self.declared[*param], false, 0);
+            declare(out, caps, self.declared[*param], 0);
         }
         if binds.is_empty() { Ok(()) } else { self.write_rows(out, caps) }
     }
@@ -182,7 +191,14 @@ impl Execute<'_> {
             out.u8(message::ROW_DATA);
             for long in [false, true] {
                 for param in sent.iter().filter(|param| is_long(**param) == long) {
-                    write_value(out, &row[*param], self.declared[*param].ty)?;
+                    let declared = self.declared[*param];
+                    match &row[*param] {
+                        Value::String(text) if declared.wide => {
+                            let units = text.encode_utf16().flat_map(u16::to_be_bytes);
+                            out.bytes(&units.collect::<Vec<_>>());
+                        }
+                        value => write_value(out, value, declared.ty)?,
+                    }
                 }
             }
         }
@@ -192,16 +208,10 @@ impl Execute<'_> {
 
 /// Tells the type of a parameter, or the one a column should arrive as. `with_locator` is how
 /// much of a LOB comes together with its locator.
-fn declare(
-    out: &mut Output,
-    caps: &Capabilities,
-    declared: Declared,
-    national: bool,
-    with_locator: u32,
-) {
+fn declare(out: &mut Output, caps: &Capabilities, declared: Declared, with_locator: u32) {
     const HAS_INDICATOR: u8 = 1;
     const PREFETCH: u32 = 0x200_0000;
-    let Declared { ty, size } = declared;
+    let Declared { ty, size, wide } = declared;
     out.u8(ty as u8);
     out.u8(HAS_INDICATOR);
     // Precision and scale.
@@ -212,7 +222,7 @@ fn declare(
     // The name and version of an object type.
     out.zeros(2);
     out.number(if ty.is_text() { UTF8 } else { 0 });
-    out.u8(match (ty.is_text(), national) {
+    out.u8(match (ty.is_text(), wide) {
         (false, _) => 0,
         (true, false) => 1,
         (true, true) => 2,
@@ -259,6 +269,7 @@ fn write_value(out: &mut Output, value: &Value, ty: OracleType) -> Result<()> {
             out.bytes(&bytes);
         }
         Value::Interval(interval) => out.bytes(&interval.to_bytes()?),
+        Value::YearMonth(interval) => out.bytes(&interval.to_bytes()?),
         Value::Lob(lob) => {
             out.size(lob.locator.len());
             out.bytes(&lob.locator);

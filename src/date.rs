@@ -213,6 +213,43 @@ impl fmt::Display for Interval {
     }
 }
 
+/// An `INTERVAL YEAR TO MONTH`, in months.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct YearMonth {
+    pub months: i64,
+}
+
+impl YearMonth {
+    const ZERO: i64 = 0x8000_0000;
+    const PART: i64 = 60;
+    /// The most years that it can have.
+    const MOST_YEARS: i64 = 999_999_999;
+
+    pub(crate) fn from_bytes(bytes: [u8; 5]) -> Self {
+        let [a, b, c, d, months] = bytes;
+        let years = i64::from(u32::from_be_bytes([a, b, c, d])) - Self::ZERO;
+        YearMonth { months: years * 12 + i64::from(months) - Self::PART }
+    }
+
+    pub(crate) fn to_bytes(self) -> Result<[u8; 5], Error> {
+        let (years, months) = (self.months / 12, self.months % 12);
+        if years.abs() > Self::MOST_YEARS {
+            return Err(Error::Data(format!("an interval can't have {years} years")));
+        }
+        let [a, b, c, d] = ((years + Self::ZERO) as u32).to_be_bytes();
+        Ok([a, b, c, d, (months + Self::PART) as u8])
+    }
+}
+
+/// As Oracle writes it: `+01-02`.
+impl fmt::Display for YearMonth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.months < 0 { '-' } else { '+' };
+        let months = self.months.unsigned_abs();
+        write!(f, "{sign}{:02}-{:02}", months / 12, months % 12)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +288,11 @@ mod tests {
             let interval = Interval { days, nanoseconds };
             assert_eq!(interval.to_string(), text);
             assert_eq!(Interval::from_bytes(interval.to_bytes().unwrap()), interval);
+        }
+        for (months, text) in [(14, "+01-02"), (-14, "-01-02"), (0, "+00-00"), (-5, "-00-05")] {
+            let interval = YearMonth { months };
+            assert_eq!(interval.to_string(), text);
+            assert_eq!(YearMonth::from_bytes(interval.to_bytes().unwrap()), interval);
         }
     }
 

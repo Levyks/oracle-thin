@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{config, connect, with_table, with_table_like};
+use common::{at, config, connect, with_table, with_table_like};
 use oracle_thin::*;
 
 fn place(ty: OracleType) -> Value {
@@ -18,8 +18,7 @@ async fn soon<T>(work: impl Future<Output = T>) -> T {
 }
 
 async fn one(connection: &Connection, sql: &str) -> Value {
-    let mut result = connection.execute(sql, &[]).await.unwrap();
-    result.rows.remove(0).into_values().remove(0)
+    connection.query(sql, &[]).await.unwrap()[0].get(0).unwrap()
 }
 
 /// For a query, "no data found" is its end. For everything else it is an error.
@@ -79,7 +78,7 @@ async fn parameters_of_another_type() {
         let sql = format!("SELECT :1 AS same_{i}, :1 AS again FROM dual");
         let ask = async |connection: &Connection, value: &Value| {
             let result = connection.execute(&sql, std::slice::from_ref(value)).await.unwrap();
-            result.rows[0].values().to_vec()
+            result.rows[0].values().map(|value| value.unwrap().to_value()).collect::<Vec<_>>()
         };
         for value in [before, after] {
             ask(&warm, value).await;
@@ -107,7 +106,7 @@ async fn results_side_by_side() {
     let sql = "SELECT LEVEL + :1, FLOOR(LEVEL / 1000) + :1 FROM dual CONNECT BY LEVEL <= 500";
     let numbers = |result: &QueryResult| -> Vec<_> {
         let rows = result.rows.iter();
-        rows.map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect()
+        rows.map(|r| (at(r, 0).as_i64().unwrap(), at(r, 1).as_i64().unwrap())).collect()
     };
     let expected = |from: i64, base: i64, count: usize| -> Vec<_> {
         (from..500).take(count).map(|i| (i + 1 + base, base)).collect()
@@ -151,7 +150,7 @@ async fn rows_that_nobody_waited_for() {
         match connection.fetch_more(&first, 10).await {
             Err(Error::Data(_)) => {}
             // It was given up before anything was sent.
-            Ok(rows) => assert_eq!(rows.rows[0][0].as_i64(), Some(101)),
+            Ok(rows) => assert_eq!(at(&rows.rows[0], 0).as_i64(), Some(101)),
             Err(e) => panic!("{e}"),
         }
     }

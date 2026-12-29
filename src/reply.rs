@@ -1,16 +1,15 @@
 //! Making sense of what the server answers.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::buffer::{Input, Length, text};
 use crate::capabilities::Capabilities;
-use crate::date::{DateTime, Interval};
 use crate::error::{Error, OracleError, Result};
 use crate::lob::{Lob, Operation};
-use crate::number::Number;
 use crate::oson;
-use crate::request::read_float;
-use crate::value::{ColumnInfo, OracleType, Row, Value};
+use crate::row::{Cell, Page, Row, ValueRef};
+use crate::value::{ColumnInfo, OracleType, Value};
 use crate::wire::Response;
 
 /// The parts that calls and answers have.
@@ -33,6 +32,10 @@ pub mod message {
     pub const SERVER_PIGGYBACK: u8 = 23;
     pub const FAST_LOG_IN: u8 = 34;
 }
+
+/// The code at the end of a query. For everything else it is an error, such as of a trigger that
+/// looked for a row.
+pub const NO_MORE_ROWS: u32 = 1403;
 
 /// What a call asked for, which decides how some parts look.
 #[derive(Debug)]
@@ -104,7 +107,9 @@ pub struct Reply {
     pub described: Option<Arc<[ColumnInfo]>>,
     /// The statement ran before, so the server only describes columns that aren't the same.
     pub runs_again: bool,
-    pub rows: Vec<Row>,
+    pub page: Page,
+    /// How many whole rows arrived.
+    pub rows: usize,
     /// The row before the first one, when these aren't the first of a query.
     pub before: Option<Row>,
     /// For each place, what was put there.
@@ -120,26 +125,39 @@ pub struct Reply {
     /// The columns whose value isn't the same as in the row before, a bit for each.
     changed: Option<Vec<u8>>,
     row: Option<PartialRow>,
-    /// A long value, as far as it arrived.
-    long: Option<Vec<u8>>,
+    /// Where a long value is, as far as it arrived.
+    long: Option<Range<usize>>,
     /// The LOB that is arriving.
     lob: Option<PartialLob>,
+    /// More of [`lob_data`](Self::lob_data) follows.
+    reads_lob: bool,
+    /// The server gave up after some rows.
+    cut: bool,
+}
+
+/// A value that was read.
+#[derive(Debug)]
+enum Found {
+    Null,
+    /// It can stay where it is, for whoever knows its type.
+    Here(Range<usize>),
+    Other(Value),
 }
 
 #[derive(Clone, Debug)]
 struct PartialLob {
     size: u64,
-    is_utf16: bool,
-    /// What came of it, when all of that is here.
-    data: Option<Vec<u8>>,
+    /// Where its contents are, when all of them are here.
+    data: Option<Range<usize>>,
 }
 
 /// A row, as far as it arrived.
 #[derive(Debug, Default)]
 struct PartialRow {
-    values: Vec<Value>,
-    /// The value after them was read, but not what follows it.
-    value: Option<Value>,
+    /// How many places are done.
+    places: usize,
+    /// The next value was read, but not what follows it.
+    value: Option<Found>,
     /// How many values a place still gets.
     left: Option<usize>,
 }
@@ -152,7 +170,7 @@ impl Response for Reply {
                 self.row(input)?;
                 continue;
             }
-            if self.long.is_some() {
+            if self.reads_lob {
                 self.lob_data(input)?;
                 continue;
             }
@@ -167,6 +185,26 @@ impl Response for Reply {
 
     fn restart(&mut self) {
         (self.row, self.long, self.lob, self.changed) = (None, None, None, None);
+        self.reads_lob = false;
+        self.cut |= self.rows > 0;
+        // What they were in is gone.
+        (self.page, self.rows) = (Page::default(), 0);
+    }
+
+    fn keeps(&self) -> bool {
+        matches!(self.asked, Asked::Rows { .. } | Asked::Returned(_) | Asked::Filled { .. })
+    }
+
+    fn finish(&mut self, input: Input) -> Result<()> {
+        let went_well = self.end.error.as_ref().is_none_or(|e| e.code == NO_MORE_ROWS);
+        if self.cut && went_well {
+            return Err(Error::Protocol("the end of rows that were taken back".to_owned()));
+        }
+        self.page.columns = Arc::clone(&self.columns);
+        if self.rows > 0 {
+            self.page.data = input.into_data();
+        }
+        Ok(())
     }
 }
 
@@ -182,7 +220,8 @@ impl Reply {
             columns,
             described: None,
             runs_again: false,
-            rows: Vec::new(),
+            page: Page::default(),
+            rows: 0,
             before: None,
             outputs: vec![Vec::new(); places],
             pairs: Vec::new(),
@@ -195,6 +234,8 @@ impl Reply {
             row: None,
             long: None,
             lob: None,
+            reads_lob: false,
+            cut: false,
         }
     }
 
@@ -244,7 +285,7 @@ impl Reply {
             message::LOB_DATA => match input.length()? {
                 None => {}
                 Some(Length::Bytes(length)) => self.lob_data = input.take(length)?.to_vec(),
-                Some(Length::Chunked) => self.long = Some(Vec::new()),
+                Some(Length::Chunked) => self.reads_lob = true,
             },
             message::IO_VECTOR => self.io_vector(input)?,
             message::WARNING => {
@@ -322,34 +363,49 @@ impl Reply {
         Ok(())
     }
 
+    /// Goes on with the contents of a LOB. Each piece is used when it arrives, as starting over for
+    /// each packet would take forever.
     fn lob_data(&mut self, input: &mut Input) -> Result<()> {
-        if let Some(data) = self.chunks(input)? {
-            self.lob_data = data;
+        while self.reads_lob {
+            let length = input.chunk()?;
+            self.lob_data.extend_from_slice(input.take(length)?);
+            self.reads_lob = length > 0;
+            input.mark();
         }
         Ok(())
     }
 
-    /// Goes on with a long value. Each chunk is used when it arrives, as starting over for
-    /// each packet would take forever.
-    fn chunks(&mut self, input: &mut Input) -> Result<Option<Vec<u8>>> {
-        let long = self.long.get_or_insert_default();
-        loop {
-            let length = input.chunk()?;
-            if length == 0 {
-                input.mark();
-                return Ok(self.long.take());
-            }
-            long.extend_from_slice(input.take(length)?);
-            input.mark();
+    /// The same for a long value of a row.
+    fn gather(&mut self, input: &mut Input) -> Result<Range<usize>> {
+        let mut value = self.long.take().unwrap_or(0..0);
+        let result = input.gather(&mut value);
+        if result.is_err() {
+            self.long = Some(value.clone());
         }
+        result.map(|()| value)
+    }
+
+    /// Reads or goes on with bytes that may be many. `None` is NULL.
+    fn bytes(&mut self, input: &mut Input) -> Result<Option<Range<usize>>> {
+        if self.long.is_none() {
+            match input.length()? {
+                None => return Ok(None),
+                Some(Length::Bytes(length)) => {
+                    input.skip(length)?;
+                    return Ok(Some(input.at() - length..input.at()));
+                }
+                Some(Length::Chunked) => {
+                    self.long = Some(0..0);
+                    input.mark();
+                }
+            }
+        }
+        self.gather(input).map(Some)
     }
 
     /// Goes on with the row that is arriving.
     fn row(&mut self, input: &mut Input) -> Result<()> {
         let mut row = self.row.take().unwrap_or_default();
-        if row.values.capacity() == 0 {
-            row.values.reserve_exact(self.columns.len());
-        }
         let result = match self.asked {
             Asked::Returned(_) | Asked::Filled { .. } => self.output_values(&mut row, input),
             _ => self.column_values(&mut row, input),
@@ -362,49 +418,58 @@ impl Reply {
 
     fn column_values(&mut self, row: &mut PartialRow, input: &mut Input) -> Result<()> {
         let most = if let Asked::Rows { most } = self.asked { most } else { 0 };
-        if self.rows.len() >= most as usize {
+        if self.rows >= most as usize {
             return Err(Error::Protocol(format!("more than {most} rows")));
         }
+        let cell = |part: Range<usize>| {
+            let cell = Cell::new(part.start, part.len());
+            cell.ok_or_else(|| Error::Data("these rows have more than 4 GB together".to_owned()))
+        };
         let columns = Arc::clone(&self.columns);
-        while let Some(column) = columns.get(row.values.len()) {
-            let index = row.values.len();
+        let first = self.rows * columns.len();
+        while let Some(column) = columns.get(self.page.cells.len() - first) {
+            let index = self.page.cells.len() - first;
             let bit =
                 |bits: &Vec<u8>| bits.get(index / 8).is_none_or(|b| b >> (index % 8) & 1 == 1);
-            let value = if self.changed.as_ref().is_none_or(bit) {
+            if self.changed.as_ref().is_none_or(bit) {
                 // This is what nearly all values are like.
                 if row.value.is_none()
                     && self.long.is_none()
                     && column.is_plain()
+                    && !self.is_wide(column)
                     && let Some(value) = input.short()
                 {
-                    row.values.push(match value {
-                        Some(bytes) => decode(column, bytes, &self.caps)?,
-                        None => Value::Null,
-                    });
+                    self.page.cells.push(value.map_or(Ok(Cell::NULL), cell)?);
                     input.mark();
                     continue;
                 }
                 if row.value.is_none() {
-                    row.value = Some(self.value(column, true, input)?);
+                    row.value = Some(self.value(column, input)?);
                     input.mark();
                 }
-                if matches!(column.oracle_type, OracleType::Long | OracleType::LongRaw) {
+                if column.is_long() {
                     // Its indicator and a code.
                     input.skip_numbers(2)?;
                 }
-                row.value.take().unwrap_or(Value::Null)
+                match row.value.take() {
+                    Some(Found::Here(part)) => self.page.cells.push(cell(part)?),
+                    Some(Found::Other(value)) => self.page.push_other(value),
+                    Some(Found::Null) | None => self.page.cells.push(Cell::NULL),
+                }
+            } else if let Some(before) = self.page.cells.len().checked_sub(columns.len()) {
+                self.page.cells.push(self.page.cells[before]);
             } else {
-                let before = self.rows.last().or(self.before.as_ref());
-                let before = before.and_then(|row| row.values.get(index));
-                before.cloned().ok_or_else(|| {
+                // It is in another piece of memory.
+                let before = self.before.as_ref().and_then(|row| row.values().nth(index));
+                let before = before.ok_or_else(|| {
                     Error::Protocol("a value like one in the row before the first".to_owned())
-                })?
-            };
-            row.values.push(value);
+                })?;
+                self.page.push_other(before?.to_value());
+            }
             input.mark();
         }
         self.changed = None;
-        self.rows.push(Row { columns, values: std::mem::take(&mut row.values) });
+        self.rows += 1;
         Ok(())
     }
 
@@ -414,8 +479,7 @@ impl Reply {
             Asked::Filled { places, .. } => (places.clone(), false),
             _ => return Ok(()),
         };
-        while let Some(place) = places.get(row.values.len()) {
-            let place_index = row.values.len();
+        while let Some(place) = places.get(row.places) {
             let mut left = match row.left {
                 Some(left) => left,
                 None if returning => input.size()?,
@@ -425,158 +489,112 @@ impl Reply {
             input.mark();
             while left > 0 {
                 if row.value.is_none() {
-                    row.value = Some(self.value(place, false, input)?);
+                    row.value = Some(self.value(place, input)?);
                     input.mark();
                 }
                 let size = input.signed()?;
                 input.mark();
-                let value = row.value.take().unwrap_or(Value::Null);
+                let value = row.value.take().unwrap_or(Found::Null);
                 if size > 0 {
                     let most = place.size;
                     let message = format!("a value of {size} bytes doesn't fit in {most} bytes");
                     return Err(Error::Data(message));
                 }
-                // This is how a Boolean says that it is NULL.
-                let value = if size < 0 { Value::Null } else { value };
-                self.outputs[place_index].push(value);
+                self.outputs[row.places].push(match value {
+                    // This is how a Boolean says that it is NULL.
+                    _ if size < 0 => Value::Null,
+                    Found::Null => Value::Null,
+                    Found::Other(value) => value,
+                    Found::Here(part) => {
+                        ValueRef::decode(place.oracle_type, input.part(part))?.to_value()
+                    }
+                });
                 left -= 1;
                 row.left = Some(left);
             }
             row.left = None;
-            row.values.push(Value::Null);
+            row.places += 1;
         }
         Ok(())
     }
 
+    /// Whether its text is in UTF-16.
+    fn is_wide(&self, column: &ColumnInfo) -> bool {
+        column.national && self.caps.national_utf16
+    }
+
     /// Reads one value of a column, or of a place that was filled.
-    fn value(&mut self, column: &ColumnInfo, fetches: bool, input: &mut Input) -> Result<Value> {
-        use OracleType::*;
+    fn value(&mut self, column: &ColumnInfo, input: &mut Input) -> Result<Found> {
+        use OracleType::{Cursor, Rowid};
 
         let ty = column.oracle_type;
-        if ty.is_lob() {
+        if ty.is_lob() && !column.whole {
             return self.lob_value(column, input);
         }
-        if column.size == 0 && !matches!(ty, Long | LongRaw) {
-            return Ok(Value::Null);
+        if column.size == 0 && !column.is_long() {
+            return Ok(Found::Null);
         }
         if ty == Cursor {
             // Its length, which says nothing.
             input.skip(1)?;
             let columns = describe(input, &self.caps)?;
             return Ok(match input.number()? as u16 {
-                0 => Value::Null,
-                number => Value::Cursor(crate::connection::Cursor::new(number, columns.into())),
+                0 => Found::Null,
+                number => {
+                    let cursor = crate::connection::Cursor::new(number, columns.into());
+                    Found::Other(Value::Cursor(cursor))
+                }
             });
         }
-        if ty == Rowid && fetches {
+        if ty == Rowid {
             return rowid(input);
         }
-        if self.long.is_none() {
-            match input.length()? {
-                None => return Ok(Value::Null),
-                // Most values are short, and need no copy of their own to be read.
-                Some(Length::Bytes(length)) => {
-                    return decode(column, input.take(length)?, &self.caps);
-                }
-                Some(Length::Chunked) => {
-                    self.long = Some(Vec::new());
-                    input.mark();
-                }
-            }
-        }
-        match self.chunks(input)? {
-            None => Ok(Value::Null),
-            // Taken as it is, as it may be large.
-            Some(bytes) if matches!(ty, Raw | LongRaw) => Ok(Value::Bytes(bytes)),
-            Some(bytes) if ty.is_text() && !column.national => text(bytes).map(Value::String),
-            Some(bytes) => decode(column, &bytes, &self.caps),
+        match self.bytes(input)? {
+            None => Ok(Found::Null),
+            Some(part) if part.start == part.end => Ok(Found::Null),
+            Some(part) if self.is_wide(column) => narrow(input, part),
+            Some(part) => Ok(Found::Here(part)),
         }
     }
 
-    /// Reads or goes on with bytes that may be many.
-    fn long_bytes(&mut self, input: &mut Input) -> Result<Option<Vec<u8>>> {
-        if self.long.is_none() {
-            match input.length()? {
-                None => return Ok(None),
-                Some(Length::Bytes(length)) => return Ok(Some(input.take(length)?.to_vec())),
-                Some(Length::Chunked) => {
-                    self.long = Some(Vec::new());
-                    input.mark();
-                }
-            }
-        }
-        self.chunks(input)
-    }
-
-    /// Reads or goes on with a LOB: its first part, if that was asked for, and a locator, which
-    /// stands for all of it.
-    fn lob_value(&mut self, column: &ColumnInfo, input: &mut Input) -> Result<Value> {
+    /// Reads or goes on with a LOB: a locator, which stands for all of it. Before that comes what is
+    /// in it, for a JSON.
+    fn lob_value(&mut self, column: &ColumnInfo, input: &mut Input) -> Result<Found> {
         let ty = column.oracle_type;
         let mut lob = match self.lob.take() {
             Some(lob) => lob,
             None => {
                 if input.size()? == 0 {
-                    return Ok(Value::Null);
+                    return Ok(Found::Null);
                 }
                 let size = input.number()?;
                 input.skip_numbers(1)?;
-                let mut is_utf16 = false;
-                if ty == OracleType::Clob && column.size > 0 {
-                    const UTF16: u64 = 2000;
-                    let charset = if input.u8()? > 0 { input.number()? } else { 0 };
-                    let national = input.u8()? == 2;
-                    is_utf16 = charset == UTF16 || national && self.caps.national_utf16;
-                }
                 input.mark();
-                PartialLob { size, is_utf16, data: None }
+                PartialLob { size, data: None }
             }
         };
-        if lob.data.is_none() {
-            lob.data = if column.size == 0 {
-                Some(Vec::new())
-            } else {
-                match self.long_bytes(input) {
-                    Ok(data) => Some(data.unwrap_or_default()),
-                    Err(e) => {
-                        self.lob = Some(lob);
-                        return Err(e);
-                    }
-                }
-            };
+        let result = self.rest_of_lob(ty, &mut lob, input);
+        if result.is_err() {
+            self.lob = Some(lob);
+        }
+        result
+    }
+
+    fn rest_of_lob(
+        &mut self,
+        ty: OracleType,
+        lob: &mut PartialLob,
+        input: &mut Input,
+    ) -> Result<Found> {
+        if ty == OracleType::Json && lob.data.is_none() {
+            lob.data = Some(self.bytes(input)?.unwrap_or(0..0));
             input.mark();
         }
-        let long_locator;
-        let locator = match input.short() {
-            Some(locator) => locator.unwrap_or_default(),
-            None => match input.bytes() {
-                Ok(locator) => {
-                    long_locator = locator.unwrap_or_default();
-                    &long_locator
-                }
-                Err(e) => {
-                    self.lob = Some(lob);
-                    return Err(e);
-                }
-            },
-        };
-        let PartialLob { size, is_utf16, data } = lob;
-        let data = data.unwrap_or_default();
-        let whole = |length: usize| column.size > 0 && length as u64 == size;
-        match ty {
-            OracleType::Json => return oson::to_text(&data).map(Value::String),
-            OracleType::Blob if whole(data.len()) => return Ok(Value::Bytes(data)),
-            OracleType::Clob if is_utf16 && whole(data.len() / 2) => {
-                return utf16(&data).map(Value::String);
-            }
-            OracleType::Clob if !is_utf16 && column.size > 0 => {
-                let text = text(data)?;
-                if whole(text.chars().count()) {
-                    return Ok(Value::String(text));
-                }
-            }
-            _ => {}
-        }
-        Ok(Value::Lob(Lob { locator: locator.into(), ty, size }))
+        let locator = input.bytes()?.unwrap_or_default();
+        Ok(Found::Other(match lob.data.take() {
+            Some(data) => Value::String(oson::to_text(input.part(data))?),
+            None => Value::Lob(Lob { locator: locator.into(), ty, size: lob.size }),
+        }))
     }
 
     fn error(&self, input: &mut Input) -> Result<End> {
@@ -761,38 +779,23 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
         );
         Error::Data(message)
     })?;
-    Ok(ColumnInfo { name, oracle_type, precision, scale, nullable, size, national })
+    Ok(ColumnInfo { name, oracle_type, precision, scale, nullable, size, national, whole: false })
 }
 
-fn decode(column: &ColumnInfo, bytes: &[u8], caps: &Capabilities) -> Result<Value> {
-    use OracleType::{
-        BinaryDouble, BinaryFloat, BinaryInteger, Blob, Boolean, Char, Clob, Date, IntervalDs,
-        IntervalYm, Json, Long, LongRaw, Raw, Rowid, Timestamp, TimestampLtz, TimestampTz, Varchar,
-    };
-
-    Ok(match column.oracle_type {
-        Varchar | Char | Long | Rowid | Clob => {
-            if column.national && caps.national_utf16 {
-                return utf16(bytes).map(Value::String);
-            }
-            Value::String(text(bytes.to_vec())?)
-        }
-        Raw | LongRaw | Blob => Value::Bytes(bytes.to_vec()),
-        OracleType::Number | BinaryInteger => Value::Number(Number::from_bytes(bytes)?),
-        BinaryDouble | BinaryFloat => Value::Float(read_float(bytes)?),
-        Date => Value::Date(DateTime::from_bytes(bytes, false)?),
-        Timestamp => Value::Timestamp(DateTime::from_bytes(bytes, false)?),
-        TimestampTz | TimestampLtz => Value::Timestamp(DateTime::from_bytes(bytes, true)?),
-        Boolean => Value::Boolean(bytes.last() == Some(&1)),
-        Json => return Err(Error::Protocol("JSON without a locator".to_owned())),
-        OracleType::Cursor => return Err(Error::Protocol("a cursor in a row".to_owned())),
-        IntervalYm => Value::String(months(sized(bytes)?)),
-        IntervalDs => Value::Interval(Interval::from_bytes(sized(bytes)?)),
-    })
-}
-
-fn sized<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
-    bytes.try_into().map_err(|_| Error::Data(format!("{bytes:?} isn't an interval")))
+/// Turns a text in UTF-16 that arrived into UTF-8. Most are plain, and those fit where they are.
+fn narrow(input: &mut Input, part: Range<usize>) -> Result<Found> {
+    let bytes = input.part_mut(part.clone());
+    let (units, rest) = bytes.as_chunks::<2>();
+    // Without stopping early, the compiler can look at many at once.
+    let plain = units.iter().fold(true, |plain, [a, b]| plain & (*a == 0) & (*b < 128));
+    if !plain || !rest.is_empty() {
+        return utf16(bytes).map(|text| Found::Other(Value::String(text)));
+    }
+    let length = bytes.len() / 2;
+    for i in 0..length {
+        bytes[i] = bytes[2 * i + 1];
+    }
+    Ok(Found::Here(part.start..part.start + length))
 }
 
 pub fn utf16(bytes: &[u8]) -> Result<String> {
@@ -813,20 +816,11 @@ pub fn utf16(bytes: &[u8]) -> Result<String> {
     Ok(text)
 }
 
-/// As Oracle writes it: `+01-02`.
-fn months(bytes: [u8; 5]) -> String {
-    let [a, b, c, d, months] = bytes;
-    let years = i64::from(u32::from_be_bytes([a, b, c, d])) - 0x8000_0000;
-    let months = years * 12 + i64::from(months) - 60;
-    let sign = if months < 0 { '-' } else { '+' };
-    format!("{sign}{:02}-{:02}", months.abs() / 12, months.abs() % 12)
-}
-
 /// A row's address, in the 18 letters that Oracle writes it with.
-fn rowid(input: &mut Input) -> Result<Value> {
+fn rowid(input: &mut Input) -> Result<Found> {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if input.length()?.is_none() {
-        return Ok(Value::Null);
+        return Ok(Found::Null);
     }
     let object = input.number()?;
     let file = input.number()?;
@@ -839,7 +833,7 @@ fn rowid(input: &mut Input) -> Result<Value> {
             text.push(LETTERS[(number >> (6 * i) & 63) as usize].into());
         }
     }
-    Ok(Value::String(text))
+    Ok(Found::Other(Value::String(text)))
 }
 
 #[cfg(test)]

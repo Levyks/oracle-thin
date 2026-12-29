@@ -1,9 +1,7 @@
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use crate::connection::Cursor;
-use crate::convert::{FromRow, FromValue};
-use crate::date::{DateTime, Interval};
+use crate::date::{DateTime, Interval, YearMonth};
 use crate::error::{Error, Result};
 use crate::lob::Lob;
 use crate::number::Number;
@@ -89,6 +87,7 @@ impl OracleType {
                 | Timestamp
                 | TimestampTz
                 | IntervalDs
+                | IntervalYm
                 | Boolean
         )
     }
@@ -121,6 +120,7 @@ pub enum Value {
     /// A `TIMESTAMP`, or one `WITH TIME ZONE` if it has a zone.
     Timestamp(DateTime),
     Interval(Interval),
+    YearMonth(YearMonth),
     Lob(Lob),
     /// Only as a parameter: a place that the statement fills, of a type and with the most
     /// bytes it may have. For `RETURNING ... INTO`, and for the `OUT` parameters of blocks. See
@@ -139,15 +139,21 @@ pub enum Value {
 pub struct Declared {
     pub ty: OracleType,
     pub size: u32,
+    /// Its text is sent as UTF-16.
+    pub wide: bool,
 }
 
 impl Declared {
     /// NULL is a text unless something else is known.
-    pub const NULL: Declared = Declared { ty: OracleType::Varchar, size: 32 };
+    pub const NULL: Declared = Declared::new(OracleType::Varchar, 32);
+
+    pub const fn new(ty: OracleType, size: u32) -> Self {
+        Declared { ty, size, wide: false }
+    }
 
     /// Whether values of `other` can be sent after declaring this.
     pub fn covers(self, other: Declared) -> bool {
-        self.ty == other.ty && self.size >= other.size
+        self.ty == other.ty && self.wide == other.wide && self.size >= other.size
     }
 }
 
@@ -199,15 +205,16 @@ impl Value {
             Value::Timestamp(DateTime { zone: None, .. }) => (OracleType::Timestamp, 11),
             Value::Timestamp(_) => (OracleType::TimestampTz, 13),
             Value::Interval(_) => (OracleType::IntervalDs, 11),
+            Value::YearMonth(_) => (OracleType::IntervalYm, 5),
             Value::Lob(lob) => (lob.ty(), 112),
             Value::Out(ty, size) => (*ty, fixed_size(*ty).unwrap_or(*size)),
             Value::InOut(value, most) => {
-                let Declared { ty, size } = value.declared().unwrap_or(Declared::NULL);
+                let Declared { ty, size, .. } = value.declared().unwrap_or(Declared::NULL);
                 (ty, fixed_size(ty).unwrap_or(size.max(*most)))
             }
             Value::Cursor(_) => (OracleType::Cursor, 4),
         };
-        Some(Declared { ty, size })
+        Some(Declared::new(ty, size))
     }
 
     pub fn as_str(&self) -> Option<&str> {
@@ -299,11 +306,14 @@ from!(
     u32: v => Value::Integer(v.into()),
     i64: v => Value::Integer(v),
     u64: v => Value::Number(v.into()),
+    isize: v => Value::Integer(v as i64),
+    usize: v => Value::Number((v as u64).into()),
     f32: v => Value::Float(v.into()),
     f64: v => Value::Float(v),
     bool: v => Value::Boolean(v),
     Number: v => Value::Number(v),
     Interval: v => Value::Interval(v),
+    YearMonth: v => Value::YearMonth(v),
     Lob: v => Value::Lob(v),
     DateTime: v => Value::Timestamp(v),
 );
@@ -328,99 +338,22 @@ pub struct ColumnInfo {
     pub size: u32,
     /// Its text is in the character set for `NCHAR`.
     pub(crate) national: bool,
+    /// A LOB that arrives with all of its contents, as a `LONG` does.
+    pub(crate) whole: bool,
 }
 
 impl ColumnInfo {
+    /// Whether its values may be of any length, and have something after them.
+    pub(crate) fn is_long(&self) -> bool {
+        self.whole || matches!(self.oracle_type, OracleType::Long | OracleType::LongRaw)
+    }
+
     /// Whether its values arrive as a length and that many bytes, and nothing else.
     pub(crate) fn is_plain(&self) -> bool {
         use OracleType::*;
         let ty = self.oracle_type;
         self.size > 0
+            && !self.whole
             && !matches!(ty, Long | LongRaw | Rowid | Clob | Blob | Json | OracleType::Cursor)
-    }
-}
-
-/// One row of a result.
-#[derive(Clone, Debug)]
-pub struct Row {
-    pub(crate) columns: Arc<[ColumnInfo]>,
-    pub(crate) values: Vec<Value>,
-}
-
-impl Row {
-    /// Reads the value of a column, which is named or counted from 0.
-    ///
-    /// It is an error if there is no such column, if the value isn't of this type or doesn't fit,
-    /// and if it is NULL, unless `T` is an `Option`.
-    ///
-    /// ```
-    /// # fn read(row: oracle_thin::Row) -> oracle_thin::Result<()> {
-    /// let id: i64 = row.get(0)?;
-    /// let name = row.get::<Option<String>>("name")?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn get<T: FromValue>(&self, column: impl ColumnIndex) -> Result<T> {
-        let index = column.index(&self.columns)?;
-        let value = &self.values[index];
-        let read = if value.is_null() { T::null() } else { T::from_value(value.clone()) };
-        read.ok_or_else(|| {
-            let ColumnInfo { name, oracle_type, .. } = &self.columns[index];
-            let what = std::any::type_name::<T>();
-            Error::Data(if value.is_null() {
-                format!("`{name}` is NULL, so it can only be read as an Option<{what}>")
-            } else {
-                format!("`{name}` is a {oracle_type:?}, and this value can't be read as {what}")
-            })
-        })
-    }
-
-    /// Reads the whole row, as a tuple or a type of your own that is [`FromRow`].
-    pub fn read<T: FromRow>(&self) -> Result<T> {
-        T::from_row(self)
-    }
-
-    pub fn columns(&self) -> &[ColumnInfo] {
-        &self.columns
-    }
-
-    pub fn values(&self) -> &[Value] {
-        &self.values
-    }
-
-    pub fn into_values(self) -> Vec<Value> {
-        self.values
-    }
-}
-
-/// A way to say which column is meant: its place, starting at 0, or its name, where upper and
-/// lower case are the same unless there are columns for both.
-pub trait ColumnIndex {
-    #[doc(hidden)]
-    fn index(&self, columns: &[ColumnInfo]) -> Result<usize>;
-}
-
-impl ColumnIndex for usize {
-    fn index(&self, columns: &[ColumnInfo]) -> Result<usize> {
-        let count = columns.len();
-        let missing = || Error::Data(format!("there is no column {self}, only {count}"));
-        Some(*self).filter(|index| *index < count).ok_or_else(missing)
-    }
-}
-
-impl ColumnIndex for &str {
-    fn index(&self, columns: &[ColumnInfo]) -> Result<usize> {
-        let exact = columns.iter().position(|c| c.name == *self);
-        exact
-            .or_else(|| columns.iter().position(|c| c.name.eq_ignore_ascii_case(self)))
-            .ok_or_else(|| Error::Data(format!("there is no column `{self}`")))
-    }
-}
-
-impl std::ops::Index<usize> for Row {
-    type Output = Value;
-
-    fn index(&self, index: usize) -> &Value {
-        &self.values[index]
     }
 }

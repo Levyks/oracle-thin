@@ -62,6 +62,16 @@ pub trait Response: Send {
 
     /// The server gave up in the middle, and starts a new response that says why.
     fn restart(&mut self) {}
+
+    /// Whether everything that arrives has to stay until the end.
+    fn keeps(&self) -> bool {
+        false
+    }
+
+    /// Everything was read, and this is it if it was [kept](Self::keeps).
+    fn finish(&mut self, _input: Input) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<F: FnMut(&mut Input) -> Result<()> + Send> Response for F {
@@ -219,14 +229,14 @@ impl Wire {
 
     /// Reads one whole response. Returns how many bytes it had.
     pub async fn receive(&mut self, response: &mut impl Response) -> Result<usize> {
-        let mut input = Input::default();
+        let mut input = Input::keeping(response.keeps());
         let mut size = 0;
         loop {
             let (mut kind, _) = self.next_packet().await?;
             if kind == packet::MARKER {
                 self.reset().await?;
                 kind = packet::DATA;
-                input = Input::default();
+                input = Input::keeping(response.keeps());
                 response.restart();
             }
             match kind {
@@ -249,7 +259,7 @@ impl Wire {
                     let message = format!("{} bytes after the end", input.left());
                     return Err(Error::Protocol(message));
                 }
-                result => return result.map(|()| size),
+                result => return result.and_then(|()| response.finish(input)).map(|()| size),
             }
         }
     }

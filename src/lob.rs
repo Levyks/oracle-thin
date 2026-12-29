@@ -6,11 +6,20 @@ use crate::value::OracleType;
 
 /// Where the database keeps a `CLOB` or a `BLOB`. It is only of use on the connection it
 /// came from, and until its transaction ends.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Lob {
     pub(crate) locator: Arc<[u8]>,
     pub(crate) ty: OracleType,
     pub(crate) size: u64,
+}
+
+impl std::fmt::Debug for Lob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lob")
+            .field("ty", &self.ty)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Lob {

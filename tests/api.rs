@@ -89,6 +89,135 @@ async fn rows_as_types() {
     .await;
 }
 
+/// Values can be borrowed from their row, which outlives everything it came with.
+#[tokio::test]
+async fn borrowed_values() {
+    let sql =
+        "SELECT 'n' || LEVEL AS name, RPAD('é', 900, 'x') AS longer, HEXTORAW('00ff') AS bytes,
+                   NULL AS nothing, TO_CLOB(LEVEL) AS body FROM dual CONNECT BY LEVEL <= 700";
+    let inline = Connection::connect_with(common::config().inline_lobs(true)).await.unwrap();
+    let mut rows = inline.query(sql, ()).await.unwrap();
+    inline.close().await.unwrap();
+    let last = rows.pop().unwrap();
+    drop(rows);
+    assert_eq!(last.get::<&str>("name").unwrap(), "n700");
+    assert_eq!(last.get::<&str>("longer").unwrap().len(), 901);
+    assert_eq!(last.get::<&[u8]>("bytes").unwrap(), [0, 255]);
+    assert_eq!(last.get::<Option<&str>>("nothing").unwrap(), None);
+    assert_eq!(last.get::<&str>("body").unwrap(), "700");
+    assert!(last.get::<&str>("bytes").is_err());
+    let names: Vec<_> = last.values().map(|value| value.unwrap().is_null()).collect();
+    assert_eq!(names, [false, false, false, true, false]);
+    assert!(format!("{last:?}").starts_with(r#"{"NAME": String("n700"), "#), "{last:?}");
+}
+
+/// The next rows are on their way while others are read, which must not show.
+#[tokio::test]
+async fn rows_that_arrive_early() {
+    use std::time::Duration;
+
+    let connection = connect().await;
+    let sql =
+        "SELECT LEVEL, FLOOR(LEVEL / 1500), RPAD('x', 300, 'y') FROM dual CONNECT BY LEVEL <= 9000";
+    let other = "SELECT LEVEL + :1 FROM dual CONNECT BY LEVEL <= 4000";
+    let mut rows = connection.rows(sql, ()).await.unwrap();
+    let mut others = connection.rows(other, (0,)).await.unwrap();
+    for i in 1..=9000_i64 {
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(
+            row.read::<(i64, i64, String)>().unwrap(),
+            (i, i / 1500, "x".to_owned() + &"y".repeat(299))
+        );
+        assert!(!connection.is_closed());
+        if i % 700 == 0 {
+            assert_eq!(
+                connection.query_one("SELECT 7 FROM dual", ()).await.unwrap().get::<u8>(0).unwrap(),
+                7
+            );
+        }
+        if i <= 4000 {
+            assert_eq!(others.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), i);
+        }
+        if i == 2500 {
+            // The same statement, with rows of its own.
+            assert_eq!(connection.query(other, (5,)).await.unwrap().len(), 4000);
+        }
+    }
+    assert!(rows.next().await.unwrap().is_none());
+    assert!(others.next().await.unwrap().is_none());
+
+    // Nobody needs the rest, which the server would look for without end.
+    let slow = "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1200 UNION ALL
+                SELECT 0 FROM all_objects a, all_objects b, all_objects c WHERE a.object_id + b.object_id < 0";
+    for round in 0..3 {
+        let mut rows = connection.rows(slow, ()).await.unwrap();
+        for i in 1..=101_i64 {
+            assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), i);
+        }
+        drop(rows);
+        let next = async {
+            match round {
+                0 => connection.ping().await,
+                1 => connection.recover().await,
+                _ => connection.query("SELECT 7 FROM dual", ()).await.map(drop),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), next).await.expect("it waits").unwrap();
+        assert!(!connection.is_closed());
+    }
+
+    // An error belongs to its place among the rows, whoever hears of it first.
+    let fails = "SELECT 10 / (2000 - LEVEL) FROM dual CONNECT BY LEVEL <= 5000";
+    for between in [false, true] {
+        let mut rows = connection.rows(fails, ()).await.unwrap();
+        let mut count = 0;
+        let error = loop {
+            match rows.next().await {
+                Ok(row) => count += u32::from(row.is_some()),
+                Err(e) => break e,
+            }
+            if between && count % 90 == 0 {
+                connection.query("SELECT 7 FROM dual", ()).await.unwrap();
+            }
+        };
+        assert_eq!(error.code(), Some(1476));
+        assert!((900..2000).contains(&count), "{count}");
+        connection.ping().await.unwrap();
+    }
+
+    // Given up while they are arriving.
+    for micros in (0..40).map(|i| i * 60) {
+        let mut rows = connection.rows(sql, ()).await.unwrap();
+        for _ in 0..101 {
+            rows.next().await.unwrap().unwrap();
+        }
+        let ping = tokio::time::timeout(Duration::from_micros(micros), connection.ping()).await;
+        if ping.is_err() {
+            connection.recover().await.unwrap();
+        }
+        let mut expected = 102;
+        while let Ok(Some(row)) = rows.next().await {
+            assert_eq!(row.get::<i64>(0).unwrap(), expected);
+            expected += 1;
+        }
+        // Either none is missing, or it was an error.
+        assert!(ping.is_err() || expected == 9001, "{expected}");
+    }
+
+    // The end of a connection doesn't wait for them.
+    for closes in [true, false] {
+        let connection = connect().await;
+        let mut rows = connection.rows(slow, ()).await.unwrap();
+        for _ in 0..101 {
+            rows.next().await.unwrap().unwrap();
+        }
+        let ends = async {
+            if closes { connection.close().await.unwrap() } else { connection.abort().await }
+        };
+        tokio::time::timeout(Duration::from_secs(20), ends).await.expect("it waits");
+    }
+}
+
 #[tokio::test]
 async fn both_ways() {
     let connection = connect().await;
@@ -337,6 +466,30 @@ async fn first_rows() {
             assert_eq!(result.rows.len(), first.min(1000) as usize);
             assert_eq!(connection.query(sql, ()).await.unwrap().len(), 1000);
         }
+    }
+    // Unless it was told, the connection learns how many are worth asking for.
+    let config: Config = std::env::var("ORACLE_THIN_URL").unwrap().parse().unwrap();
+    let connection = Connection::connect_with(config).await.unwrap();
+    let sql = "SELECT LEVEL, RPAD('x', :1, 'x') FROM dual CONNECT BY LEVEL <= :2";
+    for (length, rows, expected) in [
+        (1, 1000, 128),
+        (1, 1000, 1000),
+        // One that grew needs another trip again.
+        (1, 1200, 1126),
+        (1, 1200, 1200),
+        (1, 3, 3),
+        // Too much for one answer, so the number stays.
+        (1000, 4000, 1351),
+        (1, 1300, 1300),
+    ] {
+        let result = connection.execute(sql, (length, rows)).await.unwrap();
+        assert_eq!((result.rows.len(), result.has_more_rows), (expected, expected < rows));
+        let mut all = result.into_rows(&connection);
+        let mut count = 0;
+        while all.next().await.unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, rows);
     }
 }
 

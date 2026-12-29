@@ -38,7 +38,7 @@ pub struct Config {
     pub(crate) packet_size: u32,
     pub(crate) statement_cache_size: usize,
     pub(crate) inline_lobs: bool,
-    pub(crate) first_rows: u32,
+    pub(crate) first_rows: Option<u32>,
     pub(crate) session: Vec<(String, String)>,
     pub(crate) newest_field_version: u8,
     #[cfg(feature = "tls")]
@@ -74,8 +74,7 @@ impl Config {
             packet_size: 65_535,
             statement_cache_size: 20,
             inline_lobs: false,
-            // A page of 100 rows, which is common, comes with the news that it was all.
-            first_rows: 128,
+            first_rows: None,
             session: Vec::new(),
             newest_field_version: u8::MAX,
             #[cfg(feature = "tls")]
@@ -108,17 +107,22 @@ impl Config {
         self
     }
 
-    /// Returns `CLOB` and `BLOB` columns as [`Value::String`](crate::Value) and
-    /// [`Value::Bytes`](crate::Value), sent together with their rows. Otherwise they are
-    /// locators, and each needs another trip to the server.
+    /// Returns `CLOB` and `BLOB` columns as texts and bytes, sent together with their rows.
+    /// Otherwise they are locators, and each needs another trip to the server.
+    ///
+    /// An empty one is NULL then, as empty texts always are in Oracle. And as many as arrive together
+    /// have to fit in memory, see [`first_rows`](Self::first_rows).
     pub fn inline_lobs(mut self, inline: bool) -> Self {
         self.inline_lobs = inline;
         self
     }
 
-    /// How many rows of a query come together with its first answer. 128 unless set.
+    /// How many rows of a query come together with its first answer.
+    ///
+    /// Unless set, these are 128, and as many as the query had the last time if the program read all
+    /// of them and they are less than a megabyte.
     pub fn first_rows(mut self, rows: u32) -> Self {
-        self.first_rows = rows.max(1);
+        self.first_rows = Some(rows.max(1));
         self
     }
 

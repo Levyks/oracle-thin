@@ -12,9 +12,10 @@ use crate::buffer::Input;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
 use crate::handshake;
-use crate::lob::Operation;
+use crate::lob::{Lob, Operation};
 use crate::reply::{Asked, Reply};
-use crate::value::{ColumnInfo, OracleType, Row, Value};
+use crate::row::{Row, ValueRef};
+use crate::value::{ColumnInfo, OracleType, Value};
 use crate::wire::Response;
 use crate::{Config, Connection, crypto, oson};
 
@@ -136,8 +137,9 @@ async fn record() {
             }
         }
     };
-    // What follows is about logging in, and has secrets.
-    save(&["protocol", "types"]);
+    // What follows is about logging in, and has secrets. Since version 23 that is in the same answer,
+    // so its first two are from before this driver asked for all of them at once.
+    save(if version.as_str() < "23" { &["protocol", "types"] } else { &[] });
 
     let result = connection.execute(ROWS, &[]).await.unwrap();
     connection.fetch_more(&result, 100).await.unwrap();
@@ -161,6 +163,14 @@ async fn record() {
     save(&[]);
     connection.execute(LOBS, &[]).await.unwrap();
     save(&["described", "lobs"]);
+    let port = proxy(server.to_owned(), Arc::clone(&answers)).await;
+    let config = Config::new("127.0.0.1", port, service, user, password).first_rows(100);
+    let other = Connection::connect_with(config).await.unwrap();
+    connection.commit().await.unwrap();
+    save(&[]);
+    other.execute(LOBS, &[]).await.unwrap();
+    save(&["", "locators"]);
+    drop(other);
     let result = connection.execute(LONG, &[]).await.unwrap();
     connection.fetch_more(&result, 100).await.unwrap();
     save(&["long-described", "long"]);
@@ -187,7 +197,7 @@ fn caps(version: &str) -> Capabilities {
 
 /// Reads an answer that arrives in these pieces.
 fn read(mut reply: Reply, pieces: &[&[u8]]) -> Result<Reply> {
-    let mut input = Input::default();
+    let mut input = Input::keeping(reply.keeps());
     for (i, piece) in pieces.iter().enumerate() {
         input.extend(piece);
         match reply.read(&mut input) {
@@ -196,7 +206,10 @@ fn read(mut reply: Reply, pieces: &[&[u8]]) -> Result<Reply> {
             Ok(()) if i + 1 < pieces.len() || input.left() > 0 => {
                 return Err(Error::Protocol("bytes after the end".to_owned()));
             }
-            Ok(()) => return Ok(reply),
+            Ok(()) => {
+                reply.finish(input)?;
+                return Ok(reply);
+            }
         }
     }
     Err(Error::Incomplete)
@@ -226,7 +239,7 @@ fn cases() -> Vec<Case> {
         };
         let rows = move || Reply::new(caps, Asked::Rows { most: 100 }, [].into());
         let first = read(rows(), &[recorded(version, "rows")]).unwrap();
-        let (columns, before) = (first.columns, first.rows.last().cloned());
+        let (columns, before) = (first.columns, Row::all(first.page).pop());
         add("rows", Box::new(rows));
         add(
             "more",
@@ -244,11 +257,13 @@ fn cases() -> Vec<Case> {
             "long",
             Box::new(move || Reply::new(caps, Asked::Rows { most: 100 }, Arc::clone(&columns))),
         );
-        let columns = crate::connection::defined(&columns_of("described"), true);
-        add(
-            "lobs",
-            Box::new(move || Reply::new(caps, Asked::Rows { most: 100 }, Arc::clone(&columns))),
-        );
+        for (name, inline) in [("lobs", true), ("locators", false)] {
+            let columns = crate::connection::defined(&columns_of("described"), inline, &caps);
+            add(
+                name,
+                Box::new(move || Reply::new(caps, Asked::Rows { most: 100 }, Arc::clone(&columns))),
+            );
+        }
         let answer =
             move |asked: fn() -> Asked| Box::new(move || Reply::new(caps, asked(), [].into()));
         add("returned", answer(|| Asked::Returned(places(&returned()))));
@@ -290,29 +305,29 @@ fn locator(version: &str) -> usize {
         .unwrap()
 }
 
-fn shown(reply: &Reply) -> String {
-    let rows: Vec<_> = reply.rows.iter().map(Row::values).collect();
-    let Reply { columns, outputs, lob_data, locator, end, .. } = reply;
-    format!("{columns:?} {rows:?} {outputs:?} {lob_data:?} {locator:?} {end:?}")
+fn shown(reply: Reply) -> String {
+    let Reply { columns, page, outputs, lob_data, locator, end, .. } = &reply;
+    let rows = page.shown();
+    format!("{columns:?} {rows} {outputs:?} {lob_data:?} {locator:?} {end:?}")
 }
 
 #[test]
 fn packets_end_anywhere() {
     for Case { name, data, start } in cases() {
         let whole = read(start(), &[data]).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let expected = shown(&whole);
+        let expected = shown(whole);
         assert!(data.len() < 20_000, "{name} has {} bytes", data.len());
         let last = data.len() - 1;
         for at in 1..data.len() {
             let (a, b) = data.split_at(at);
             let reply = read(start(), &[a, b]);
             let reply = reply.unwrap_or_else(|e| panic!("{name} at {at} of {last}: {e}"));
-            assert!(shown(&reply) == expected, "{name} at {at} of {last}");
+            assert!(shown(reply) == expected, "{name} at {at} of {last}");
         }
         for size in [1, 2, 3, 7] {
             let pieces: Vec<_> = data.chunks(size).collect();
             let reply = read(start(), &pieces).unwrap_or_else(|e| panic!("{name} by {size}: {e}"));
-            assert!(shown(&reply) == expected, "{name} by {size}");
+            assert!(shown(reply) == expected, "{name} by {size}");
         }
     }
 }
@@ -325,15 +340,22 @@ fn what_was_recorded() {
             let case = cases().into_iter().find(|case| case.name == name).unwrap();
             read((case.start)(), &[case.data]).unwrap()
         };
-        let (first, more) = (find("rows"), find("more"));
-        assert_eq!((first.rows.len(), more.rows.len()), (100, 10));
-        assert_eq!(more.rows[9][0].as_i64(), Some(110));
-        assert_eq!(more.rows[9][11].as_str().map(str::len), Some(700));
-        let lobs = find("lobs");
-        assert_eq!(lobs.rows[3][1].as_str(), Some(&*"aé€😀".repeat(75)));
+        let rows = |name: &str| Row::all(find(name).page);
+        let more = rows("more");
+        assert_eq!((rows("rows").len(), more.len()), (100, 10));
+        assert_eq!(more[9].get::<i64>(0).unwrap(), 110);
+        assert_eq!(more[9].get::<&str>(11).unwrap().len(), 700);
+        // As in the last row of the answer before.
+        assert_eq!(more[0].get::<Option<&str>>(2).unwrap(), None);
+        let lobs = rows("lobs");
+        assert_eq!(lobs[3].get::<&str>(1).unwrap(), "aé€😀".repeat(75));
         let json = r#"{"a":[1.5,-2,true,null,"é"],"b":{"c":"d"}}"#;
-        assert_eq!(lobs.rows[1][3].as_str(), Some(json));
-        assert_eq!(find("long").rows[2][1].as_str(), Some(&*"aé€😀".repeat(60)));
+        assert_eq!(lobs[1].get::<&str>(3).unwrap(), json);
+        let locators = rows("locators");
+        assert_eq!(locators[3].get::<Lob>(1).unwrap().size(), 75 * 5);
+        assert_eq!(locators[3].get::<Lob>(2).unwrap().size(), 300);
+        assert_eq!(locators[0].get::<Option<Lob>>(1).unwrap().map(|lob| lob.size()), None);
+        assert_eq!(rows("long")[2].get::<&str>(1).unwrap(), "aé€😀".repeat(60));
         let returned = find("returned");
         assert_eq!(returned.outputs[1][3].as_str(), Some(&*"aé€😀".repeat(60)));
         assert!(returned.outputs[1][0].is_null());
@@ -431,7 +453,11 @@ fn hostile_answers() {
         let data = random.change(case.data);
         let (a, b) = data.split_at(random.next(data.len()));
         if let Ok(reply) = read((case.start)(), &[a, b]) {
-            assert!(reply.rows.len() <= 100, "{}", case.name);
+            assert!(reply.rows <= 100, "{}", case.name);
+            // Reading what arrived is where bad bytes are noticed.
+            for row in Row::all(reply.page) {
+                row.values().for_each(|value| drop(value.map(ValueRef::to_value)));
+            }
         }
         let _ = read((case.start)(), &[&random.bytes(200)]);
     }
@@ -555,12 +581,15 @@ async fn speed() {
         for _ in 0..300 {
             let begin = std::time::Instant::now();
             let mut reply = start();
-            let mut input = Input::new(data.clone());
+            let mut input = Input::keeping(true);
+            input.extend(&data);
             reply.read(&mut input).unwrap();
+            reply.finish(input).unwrap();
+            let rows = Row::all(reply.page);
             reading = reading.min(begin.elapsed());
-            assert_eq!(reply.rows.len(), result.rows.len());
+            assert_eq!(rows.len(), result.rows.len());
             let begin = std::time::Instant::now();
-            drop(reply);
+            drop(rows);
             dropping = dropping.min(begin.elapsed());
         }
         let (rows, columns) = (result.rows.len() as u128, result.columns.len());

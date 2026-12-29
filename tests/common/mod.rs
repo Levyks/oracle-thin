@@ -28,6 +28,11 @@ pub fn is_older() -> bool {
     std::env::var("ORACLE_THIN_FIELD_VERSION").is_ok_and(|v| v.parse::<u8>().unwrap() < 14)
 }
 
+/// What a row has in a column.
+pub fn at(row: &Row, column: usize) -> ValueRef<'_> {
+    row.get(column).unwrap()
+}
+
 pub async fn connect() -> Connection {
     Connection::connect_with(config()).await.unwrap()
 }

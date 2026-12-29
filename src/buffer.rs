@@ -1,5 +1,7 @@
 //! Reading and writing the pieces that messages are made of.
 
+use std::ops::Range;
+
 use crate::error::{Error, Result};
 
 /// The longest value whose length fits in one byte. Longer ones are sent in chunks.
@@ -15,6 +17,8 @@ pub struct Input {
     data: Vec<u8>,
     at: usize,
     mark: usize,
+    /// See [`keeping`](Self::keeping).
+    keeps: bool,
     /// See [`Capabilities::large_chunks`](crate::capabilities::Capabilities).
     pub small_chunks: bool,
 }
@@ -24,8 +28,13 @@ impl Input {
         Input { data, ..Input::default() }
     }
 
+    /// If `keeps`, what was used stays, for somebody who knows where in there the values are.
+    pub fn keeping(keeps: bool) -> Self {
+        Input { keeps, ..Input::default() }
+    }
+
     pub fn extend(&mut self, more: &[u8]) {
-        if self.mark > 0 {
+        if self.mark > 0 && !self.keeps {
             self.data.drain(..self.mark);
             self.at -= self.mark;
             self.mark = 0;
@@ -44,6 +53,48 @@ impl Input {
 
     pub fn left(&self) -> usize {
         self.data.len() - self.at
+    }
+
+    /// How far it was read.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    /// Everything that arrived, if it was [kept](Self::keeping).
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    /// What was read, from one place to another.
+    pub fn part(&self, part: Range<usize>) -> &[u8] {
+        &self.data[part]
+    }
+
+    /// Changes something that was read, and won't be again.
+    pub fn part_mut(&mut self, part: Range<usize>) -> &mut [u8] {
+        &mut self.data[part]
+    }
+
+    /// Goes on with a long value whose pieces are arriving, and puts them next to each other.
+    /// `value` is where that is, as far as it goes. Only if everything is [kept](Self::keeping).
+    pub fn gather(&mut self, value: &mut Range<usize>) -> Result<()> {
+        loop {
+            let length = self.chunk()?;
+            if length > 0 {
+                self.skip(length)?;
+                let piece = self.at - length..self.at;
+                if value.start == value.end {
+                    *value = piece;
+                } else {
+                    self.data.copy_within(piece, value.end);
+                    value.end += length;
+                }
+            }
+            self.mark();
+            if length == 0 {
+                return Ok(());
+            }
+        }
     }
 
     pub fn take(&mut self, count: usize) -> Result<&[u8]> {
@@ -112,19 +163,21 @@ impl Input {
 
     /// A value that is short and here as a whole, `Some(None)` if it is NULL. Otherwise nothing
     /// was read.
-    pub fn short(&mut self) -> Option<Option<&[u8]>> {
-        let rest = &self.data[self.at..];
-        let length = *rest.first()?;
+    pub fn short(&mut self) -> Option<Option<Range<usize>>> {
+        let length = *self.data.get(self.at)?;
         match length {
             0 | NULL => {
                 self.at += 1;
                 Some(None)
             }
             1..=253 => {
-                let end = 1 + usize::from(length);
-                let value = rest.get(1..end)?;
-                self.at += end;
-                Some(Some(value))
+                let start = self.at + 1;
+                let end = start + usize::from(length);
+                if end > self.data.len() {
+                    return None;
+                }
+                self.at = end;
+                Some(Some(start..end))
             }
             CHUNKED => None,
         }

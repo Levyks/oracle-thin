@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{config, connect, with_table};
+use common::{at, config, connect, with_table};
 use oracle_thin::*;
 
 fn number(ty: OracleType) -> Value {
@@ -26,10 +26,10 @@ async fn every_row_arrives() {
         }
         assert_eq!(rows.len() as i64, count);
         for (i, row) in rows.iter().enumerate() {
-            assert_eq!(row[0].as_i64(), Some(i as i64 + 1));
-            assert_eq!(row[1].as_i64(), Some((i as i64 + 1) % 2));
-            assert_eq!(row[2].as_str().unwrap().len(), 1000);
-            assert!(row[3].is_null());
+            assert_eq!(at(row, 0).as_i64(), Some(i as i64 + 1));
+            assert_eq!(at(row, 1).as_i64(), Some((i as i64 + 1) % 2));
+            assert_eq!(at(row, 2).as_str().unwrap().len(), 1000);
+            assert!(at(row, 3).is_null());
         }
     }
 }
@@ -43,7 +43,7 @@ async fn errors_have_numbers_and_leave_the_connection_usable() {
     assert_eq!((e.code, e.position), (904, Some(7)));
     assert!(e.message.starts_with("ORA-00904"), "{}", e.message);
     let result = connection.execute("SELECT 1 FROM dual", &[]).await.unwrap();
-    assert_eq!(result.rows[0][0].as_i64(), Some(1));
+    assert_eq!(at(&result.rows[0], 0).as_i64(), Some(1));
     let error = connection.execute("SELECT :1 FROM dual", &[]).await.unwrap_err();
     assert_eq!(error.to_string(), "the statement has 1 parameters, not 0");
     // While rows are on their way.
@@ -93,18 +93,72 @@ async fn values_of_every_size() {
                 let result = connection.execute(sql, &[]).await.unwrap();
                 for (row, size) in result.rows.iter().zip(&sizes) {
                     if *size == 0 {
-                        assert!(row.values().iter().all(Value::is_null));
+                        assert!(row.values().all(|value| value.unwrap().is_null()));
                         continue;
                     }
-                    assert_eq!(row[0].as_str(), Some(&*text(*size)));
-                    assert!(matches!(&row[1], Value::Bytes(b) if b.len() == *size));
-                    assert_eq!(row[2].as_str(), Some(&*text((*size).min(300))));
+                    assert_eq!(at(row, 0).as_str(), Some(&*text(*size)));
+                    assert!(matches!(at(row, 1), ValueRef::Bytes(b) if b.len() == *size));
+                    assert_eq!(at(row, 2).as_str(), Some(&*text((*size).min(300))));
                 }
                 assert_eq!(result.rows.len(), sizes.len());
             }
         },
     )
     .await;
+}
+
+/// The server converts long texts in pieces, and some versions break the letters in between.
+#[tokio::test]
+async fn letters_at_every_place() {
+    let connection = Connection::connect_with(config().inline_lobs(true)).await.unwrap();
+    with_table(connection, "id NUMBER, a CLOB, b NCLOB", async |connection, table| {
+        let texts: Vec<String> = ["😀", "a😀", "aé€😀", "é😀€", "xy"]
+            .iter()
+            .flat_map(|part| [part.repeat(70_000), format!("a{}", part.repeat(70_000))])
+            .collect();
+        for (id, text) in texts.iter().enumerate() {
+            for column in ["a", "b"] {
+                let insert = format!("INSERT INTO {table} (id, {column}) VALUES (:1, :2)");
+                connection.execute(&insert, (id, text)).await.unwrap();
+            }
+        }
+        for column in ["a", "b"] {
+            let sql =
+                format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL ORDER BY id");
+            let rows = connection.query(&sql, ()).await.unwrap();
+            assert_eq!(rows.len(), texts.len());
+            for (i, (row, text)) in rows.iter().zip(&texts).enumerate() {
+                assert!(row.get::<&str>(0).unwrap() == text, "{column} {i}");
+            }
+        }
+    })
+    .await;
+}
+
+/// A LOB with nothing in it isn't NULL, unless its contents are asked for: the server says the same
+/// about both then.
+#[tokio::test]
+async fn empty_lobs() {
+    for inline in [false, true] {
+        let connection = Connection::connect_with(config().inline_lobs(inline)).await.unwrap();
+        with_table(connection, "id NUMBER, a CLOB, b BLOB, c NCLOB", async |connection, table| {
+            let sql =
+                format!("INSERT INTO {table} VALUES (1, EMPTY_CLOB(), EMPTY_BLOB(), N'é€😀')");
+            connection.execute(&sql, ()).await.unwrap();
+            connection.execute(&format!("INSERT INTO {table} (id) VALUES (2)"), ()).await.unwrap();
+            let sql = format!("SELECT a, b, c FROM {table} ORDER BY id");
+            let rows = connection.query(&sql, ()).await.unwrap();
+            let empty = [0, 1].map(|column| at(&rows[0], column).is_null());
+            assert_eq!(empty, [inline; 2]);
+            if inline {
+                assert_eq!(rows[0].get::<&str>("c").unwrap(), "é€😀");
+            } else {
+                assert_eq!(rows[0].get::<Lob>("a").unwrap().size(), 0);
+            }
+            assert!(rows[1].values().all(|value| value.unwrap().is_null()));
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -117,20 +171,20 @@ async fn lobs_on_their_own() {
     let result = connection.execute(sql, &[Value::Lob(lob.clone())]).await.unwrap();
     let row = &result.rows[0];
     let mut read = Vec::new();
-    assert!(row[3].is_null());
+    assert!(at(row, 3).is_null());
     for i in [0, 2] {
-        let Value::Lob(lob) = &row[i] else { panic!("{i}: {:?}", row[i]) };
+        let ValueRef::Lob(lob) = at(row, i) else { panic!("{i}: {row:?}") };
         read.push(connection.read_lob(lob).await.unwrap());
     }
     assert_eq!(read[0].as_str(), Some(&*text));
-    assert_eq!(row[1].as_i64(), Some(text.encode_utf16().count() as i64));
+    assert_eq!(at(row, 1).as_i64(), Some(text.encode_utf16().count() as i64));
     assert!(matches!(&read[1], Value::Bytes(b) if b == &[0, 255]));
     connection.free_lob(lob).await.unwrap();
     let sql = "SELECT NVL(SUM(cache_lobs + nocache_lobs), 0) FROM v$temporary_lobs
                WHERE sid = SYS_CONTEXT('USERENV', 'SID')";
     let result = connection.execute(sql, &[]).await.unwrap();
     // The one from `TO_BLOB`.
-    assert!(result.rows[0][0].as_i64() <= Some(1));
+    assert!(at(&result.rows[0], 0).as_i64() <= Some(1));
 }
 
 #[tokio::test]
@@ -146,12 +200,12 @@ async fn types() {
                FROM dual";
     let result = connection.execute(sql, &[]).await.unwrap();
     let row = &result.rows[0];
-    assert_eq!((row[0].as_f64(), row[1].as_f64()), (Some(1.5), Some(-1.5)));
-    assert!(matches!(&row[2], Value::Bytes(b) if b == &[0, 255]));
-    assert_eq!((row[3].as_str(), row[4].as_str()), (Some("aé€😀"), Some("x  ")));
-    assert_eq!(row[5].as_str(), row[13].as_str());
-    let date = |i: usize| match &row[i] {
-        Value::Date(date) | Value::Timestamp(date) => *date,
+    assert_eq!((at(row, 0).as_f64(), at(row, 1).as_f64()), (Some(1.5), Some(-1.5)));
+    assert!(matches!(at(row, 2), ValueRef::Bytes(&[0, 255])));
+    assert_eq!((at(row, 3).as_str(), at(row, 4).as_str()), (Some("aé€😀"), Some("x  ")));
+    assert_eq!(at(row, 5).as_str(), at(row, 13).as_str());
+    let date = |i: usize| match at(row, i) {
+        ValueRef::Date(date) | ValueRef::Timestamp(date) => date,
         other => panic!("{other:?}"),
     };
     assert_eq!(date(6).year, -4712);
@@ -159,15 +213,15 @@ async fn types() {
     assert_eq!((date(8).hour, date(8).minute, date(8).zone), (6, 34, Some(Zone::Offset(-210))));
     assert!(matches!(date(9), DateTime { hour: 3, zone: Some(Zone::Region(_)), .. }));
     let interval = Interval { days: 1, nanoseconds: 7_384_500_000_000 };
-    assert!(matches!(&row[10], Value::Interval(i) if *i == interval));
-    assert_eq!(row[11].as_str(), Some("-01-02"));
+    assert!(matches!(at(row, 10), ValueRef::Interval(i) if i == interval));
+    assert_eq!(row.get::<YearMonth>(11).unwrap().to_string(), "-01-02");
     assert!(
-        matches!(&row[12], Value::Number(n) if n.to_string() == "123456789012345678901234567890.5")
+        matches!(at(row, 12), ValueRef::Number(n) if n.to_string() == "123456789012345678901234567890.5")
     );
 
     // What the server makes of the values that are sent.
     let sql = "SELECT DUMP(:1), DUMP(:2), DUMP(:3), TO_CHAR(:4, 'YYYY-MM-DD HH24:MI:SS.FF9'),
-                      TO_CHAR(:5, 'YYYY-MM-DD HH24:MI:SS'), DUMP(:6), TO_CHAR(:7), :8, :9 FROM dual";
+                      TO_CHAR(:5, 'YYYY-MM-DD HH24:MI:SS'), DUMP(:6), TO_CHAR(:7), :8, :9, :10, :11 FROM dual";
     let params = [
         "0.05".parse::<Number>().unwrap().into(),
         i64::MIN.into(),
@@ -178,18 +232,22 @@ async fn types() {
         (-0.25).into(),
         Value::Timestamp(date(8)),
         Value::Interval(interval),
+        YearMonth { months: -14 }.into(),
+        YearMonth { months: 25 }.into(),
     ];
     for _ in 0..2 {
         let result = connection.execute(sql, &params).await.unwrap();
         let row = &result.rows[0];
-        assert_eq!(row[0].as_str(), Some("Typ=2 Len=2: 192,6"));
-        assert_eq!(row[1].as_str(), Some("Typ=2 Len=12: 53,92,79,68,29,98,33,47,24,43,93,102"));
-        assert_eq!(row[2].as_str(), Some("Typ=23 Len=2: 1,2"));
-        assert_eq!(row[3].as_str(), Some("2026-01-02 03:04:05.123456789"));
-        assert_eq!(row[4].as_str(), Some("2026-01-02 03:04:05"));
-        assert_eq!((row[5].as_str(), row[6].as_str()), (Some("NULL"), Some("-2.5E-001")));
-        assert!(matches!(&row[7], Value::Timestamp(back) if *back == date(8)));
-        assert!(matches!(&row[8], Value::Interval(back) if *back == interval));
+        assert_eq!(at(row, 0).as_str(), Some("Typ=2 Len=2: 192,6"));
+        assert_eq!(at(row, 1).as_str(), Some("Typ=2 Len=12: 53,92,79,68,29,98,33,47,24,43,93,102"));
+        assert_eq!(at(row, 2).as_str(), Some("Typ=23 Len=2: 1,2"));
+        assert_eq!(at(row, 3).as_str(), Some("2026-01-02 03:04:05.123456789"));
+        assert_eq!(at(row, 4).as_str(), Some("2026-01-02 03:04:05"));
+        assert_eq!((at(row, 5).as_str(), at(row, 6).as_str()), (Some("NULL"), Some("-2.5E-001")));
+        assert!(matches!(at(row, 7), ValueRef::Timestamp(back) if back == date(8)));
+        assert!(matches!(at(row, 8), ValueRef::Interval(back) if back == interval));
+        assert_eq!(row.get::<YearMonth>(9).unwrap(), YearMonth { months: -14 });
+        assert_eq!(row.get::<YearMonth>(10).unwrap(), YearMonth { months: 25 });
     }
 }
 
@@ -253,15 +311,15 @@ async fn batches() {
             assert!(!connection.in_transaction());
             let sql = &format!("SELECT COUNT(*), COUNT(name) FROM {table}");
             let result = connection.execute(sql, &[]).await.unwrap();
-            assert_eq!(result.rows[0][0].as_i64(), Some(50_000));
-            assert_eq!(result.rows[0][1].as_i64(), Some(33_333));
+            assert_eq!(at(&result.rows[0], 0).as_i64(), Some(50_000));
+            assert_eq!(at(&result.rows[0], 1).as_i64(), Some(33_333));
             // Closing undoes what isn't saved.
             let other = connect().await;
             other.execute(&format!("DELETE FROM {table}"), &[]).await.unwrap();
             other.close().await.unwrap();
             let result =
                 connection.execute(&format!("SELECT COUNT(*) FROM {table}"), &[]).await.unwrap();
-            assert_eq!(result.rows[0][0].as_i64(), Some(50_000));
+            assert_eq!(at(&result.rows[0], 0).as_i64(), Some(50_000));
             let mixed = [vec![1.into(), "a".into()], vec!["b".into(), "a".into()]];
             let error = connection.execute_batch(insert, &mixed).await.unwrap_err();
             assert!(error.to_string().contains("parameter 1 is a Number"), "{error}");
@@ -288,7 +346,8 @@ async fn a_cancelled_call_stops() {
     let connection = connect().await;
     // The next session may get the same number, but not the same serial number with it.
     let own = "SELECT sid, serial# FROM v$session WHERE sid = SYS_CONTEXT('USERENV', 'SID')";
-    let own = connection.query_one(own, ()).await.unwrap().into_values();
+    let own = connection.query_one(own, ()).await.unwrap();
+    let own = [own.get::<Value>(0).unwrap(), own.get::<Value>(1).unwrap()];
     let endless = "SELECT COUNT(*) FROM all_objects, all_objects, all_objects";
     let call = connection.execute(endless, &[]);
     assert!(tokio::time::timeout(Duration::from_millis(500), call).await.is_err());
@@ -334,8 +393,8 @@ async fn json_as_text() {
         for _ in 0..2 {
             let sql = "SELECT JSON(:1), 1 FROM dual";
             let result = connection.execute(sql, &[Value::Lob(lob.clone())]).await.unwrap();
-            assert_eq!(result.rows[0][0].as_str(), Some(json));
-            assert_eq!(result.rows[0][1].as_i64(), Some(1));
+            assert_eq!(at(&result.rows[0], 0).as_str(), Some(json));
+            assert_eq!(at(&result.rows[0], 1).as_i64(), Some(1));
         }
     }
 }
@@ -448,7 +507,7 @@ async fn cancelled_calls_and_going_on() {
         }
         let sql = format!("SELECT {number} FROM dual");
         let result = connection.execute(&sql, &[]).await.unwrap();
-        assert_eq!(result.rows[0][0].as_i64(), Some(number as i64));
+        assert_eq!(at(&result.rows[0], 0).as_i64(), Some(number as i64));
     }
     assert!(cancelled > 200 && replaced < 20, "{cancelled} {replaced}");
 }
@@ -501,7 +560,7 @@ async fn local_time_zones() {
                     assert_eq!(rows.len() as i64, (251 - from).max(0), "{columns}");
                     let place = columns.split(", ").position(|c| c == "at").unwrap();
                     for row in &rows {
-                        let Value::Timestamp(at) = row[place] else { panic!("{row:?}") };
+                        let ValueRef::Timestamp(at) = at(row, place) else { panic!("{row:?}") };
                         assert_eq!((at.day, at.hour, at.minute, at.second), (5, 12, 30, 15));
                     }
                 }

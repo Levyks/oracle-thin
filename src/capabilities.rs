@@ -69,6 +69,18 @@ impl Capabilities {
         self.server >= 14
     }
 
+    /// Servers before 23 turn the text of a long `CLOB` into UTF-8 piece by piece, and destroy each
+    /// letter outside of the first 65,536, such as an emoji, that is on the border of two pieces. If
+    /// it is asked for like that of an `NCLOB`, it comes as it is, which is UTF-16.
+    pub fn breaks_letters(&self) -> bool {
+        self.national_utf16 && self.server < 17
+    }
+
+    /// Version 11 does the same to the UTF-8 that is stored in a `CLOB`.
+    pub fn breaks_stored_letters(&self) -> bool {
+        self.national_utf16 && !self.since_12_1()
+    }
+
     /// Since 23.1.
     pub fn domains(&self) -> bool {
         self.field_version >= 17

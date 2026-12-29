@@ -5,6 +5,9 @@
 //!
 //! With `alone`, only this driver runs, and ten times as often, which is for a profiler.
 //!
+//! With `THIN_BENCH_DELAY=1000`, a trip to the server and back takes that many microseconds longer,
+//! as in a network.
+//!
 //! All do the same work in turns, and what they read is compared. The time that passes has the
 //! server's part in it, the CPU time and the allocations haven't. `oracle-rs` 0.1.7 never closes a
 //! statement on the server, which allows 300, so it gets a new connection for each round.
@@ -55,16 +58,16 @@ type Found = (u64, f64);
 
 mod thin {
     use super::*;
-    use oracle_thin::{Connection, Value};
+    use oracle_thin::{Connection, ValueRef};
 
     pub async fn open(url: &str) -> Result<Connection, Failure> {
         let config: oracle_thin::Config = url.parse()?;
         Ok(Connection::connect_with(config.inline_lobs(true)).await?)
     }
 
-    fn size(value: &Value) -> f64 {
+    fn size(value: ValueRef<'_>) -> f64 {
         match value {
-            Value::String(text) => text.len() as f64,
+            ValueRef::String(text) => text.len() as f64,
             other => other.as_f64().unwrap_or(0.0),
         }
     }
@@ -74,7 +77,9 @@ mod thin {
         let mut rows = c.rows(sql, (most,)).await?;
         while let Some(row) = rows.next().await? {
             found.0 += 1;
-            found.1 += row.values().iter().map(size).sum::<f64>();
+            for value in row.values() {
+                found.1 += size(value?);
+            }
         }
         Ok(found)
     }
@@ -259,6 +264,53 @@ impl Side {
     }
 }
 
+/// Passes everything on, and later: half of `trip` in each direction. It takes nothing from how
+/// much fits through. These are threads, as the timer of an async program is too coarse for this.
+fn far_away(url: &str, trip: Duration) -> Result<String, Failure> {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::mpsc;
+
+    let config: oracle_thin::Config = url.parse()?;
+    let server = (config.host.clone(), config.port);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let pass = move |mut from: TcpStream, mut to: TcpStream| {
+        let (sender, receiver) = mpsc::channel::<(Instant, Vec<u8>)>();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 1 << 16];
+            while let Ok(length @ 1..) = from.read(&mut buffer) {
+                let due = Instant::now() + trip / 2;
+                if sender.send((due, buffer[..length].to_vec())).is_err() {
+                    return;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for (due, data) in receiver {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                if to.write_all(&data).is_err() {
+                    return;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+        });
+    };
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (Ok(client), Ok(server)) = (client, TcpStream::connect(&server)) else { return };
+            let _ = (client.set_nodelay(true), server.set_nodelay(true));
+            let (Ok(client2), Ok(server2)) = (client.try_clone(), server.try_clone()) else {
+                return;
+            };
+            pass(client, server);
+            pass(server2, client2);
+        }
+    });
+    let near = format!("127.0.0.1:{port}");
+    Ok(url.replace(&format!("{}:{}", config.host, config.port), &near))
+}
+
 /// Whether they read the same, apart from what adding up rounds.
 fn same(a: Option<Found>, b: Option<Found>) -> bool {
     let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
@@ -273,7 +325,10 @@ enum Work {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Failure> {
-    let url = std::env::var("ORACLE_THIN_URL")?;
+    let mut url = std::env::var("ORACLE_THIN_URL")?;
+    if let Ok(delay) = std::env::var("THIN_BENCH_DELAY") {
+        url = far_away(&url, Duration::from_micros(delay.parse()?))?;
+    }
     let filter = std::env::args().nth(1).unwrap_or_default();
     let alone = std::env::args().nth(2).is_some_and(|arg| arg == "alone");
     let ours = thin::open(&url).await?;

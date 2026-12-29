@@ -49,6 +49,7 @@ mod pool;
 mod recorded;
 mod reply;
 mod request;
+mod row;
 mod rows;
 mod statement;
 #[cfg(feature = "tls")]
@@ -60,7 +61,7 @@ mod wire;
 pub use config::{Config, ServiceMethod};
 pub use connection::{Connection, Cursor, QueryResult};
 pub use convert::{FromRow, FromValue};
-pub use date::{DateTime, Interval, Zone};
+pub use date::{DateTime, Interval, YearMonth, Zone};
 pub use error::{Error, OracleError, Result};
 pub use lob::Lob;
 pub use number::Number;
@@ -69,13 +70,14 @@ pub use params::Given;
 pub use params::{Named, Params};
 #[cfg(feature = "deadpool")]
 pub use pool::{Manager, Pool, PooledConnection};
+pub use row::{ColumnIndex, Row, ValueRef};
 pub use rows::Rows;
 #[cfg(feature = "tls")]
 pub use rustls;
 pub use statement::StatementKind;
 #[cfg(feature = "tls")]
 pub use tls::TlsConfig;
-pub use value::{ColumnIndex, ColumnInfo, OracleType, Row, Value};
+pub use value::{ColumnInfo, OracleType, Value};
 
 /// The examples in the guides are compiled with the tests.
 #[cfg(doctest)]
