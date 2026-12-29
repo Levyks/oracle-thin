@@ -4,7 +4,6 @@ Rust has several drivers for Oracle. This is how they differ, as of December 202
 
 | | oracle-thin | [`oracledb`](https://crates.io/crates/oracledb) | [`oracle-rs`](https://crates.io/crates/oracle-rs) | [`oracle`](https://crates.io/crates/oracle) |
 | --- | --- | --- | --- | --- |
-| Made by | Queria's author | Oracle | Stian Grytøyr | Kubo Takehiro |
 | Calls | async, on tokio | block the thread | async, on tokio | block the thread |
 | Needs Oracle's client | no | no | no | yes |
 | Oldest server | **11g** | 12.1 | 12.1 | depends on the client |
