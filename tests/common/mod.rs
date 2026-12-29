@@ -18,6 +18,11 @@ pub fn config() -> Config {
     }
 }
 
+/// Whether the server is older than this version, which means that it doesn't have what comes next.
+pub fn lacks(connection: &Connection, version: [u8; 2]) -> bool {
+    connection.server_version()[..2] < version[..]
+}
+
 /// Whether the tests speak as a driver from before version 20, see `config`.
 pub fn is_older() -> bool {
     std::env::var("ORACLE_THIN_FIELD_VERSION").is_ok_and(|v| v.parse::<u8>().unwrap() < 14)

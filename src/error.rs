@@ -49,6 +49,21 @@ pub struct OracleError {
 }
 
 impl Error {
+    /// Corrects how many lists of a batch worked. For a list of `INSERT ... VALUES`, version 11 says
+    /// that all did, although one failed. The rows are right, and there is one for each list. An
+    /// insert that writes behind the end of the table says that of the rows too, and does all or
+    /// nothing.
+    pub(crate) fn of_batch(mut self, lists: usize) -> Self {
+        if let Error::Oracle(e) = &mut self
+            && e.worked >= lists
+        {
+            let rows = usize::try_from(e.rows_affected).unwrap_or(usize::MAX);
+            e.worked = if rows < lists { rows } else { 0 };
+            e.rows_affected = e.worked as u64;
+        }
+        self
+    }
+
     /// The number after `ORA-`.
     pub fn code(&self) -> Option<u32> {
         match self {

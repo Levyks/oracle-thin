@@ -184,7 +184,10 @@ impl QueryResult {
 /// # Ok(())
 /// # }
 /// ```
-pub struct Connection(Mutex<Inner>);
+pub struct Connection {
+    inner: Mutex<Inner>,
+    version: [u8; 5],
+}
 
 /// Where a call is.
 #[derive(Clone, Copy, PartialEq)]
@@ -250,9 +253,9 @@ impl Connection {
     }
 
     pub async fn connect_with(config: Config) -> Result<Self> {
-        let (wire, caps) = handshake::connect(&config).await?;
+        let (wire, caps, version) = handshake::connect(&config).await?;
         let size = std::num::NonZeroUsize::new(config.statement_cache_size);
-        Ok(Connection(Mutex::new(Inner {
+        let inner = Inner {
             wire,
             caps,
             state: State::Idle,
@@ -269,7 +272,14 @@ impl Connection {
             lost: 0,
             zone: None,
             lobs: 0,
-        })))
+        };
+        Ok(Connection { inner: Mutex::new(inner), version })
+    }
+
+    /// The version of the server, such as `[19, 22, 0, 0, 0]`. For what only newer ones can do,
+    /// compare it: `connection.server_version() >= [12, 2, 0, 0, 0]`.
+    pub fn server_version(&self) -> [u8; 5] {
+        self.version
     }
 
     /// Whether it can't be used any more: it failed, a call was cancelled halfway, or the server
@@ -277,7 +287,9 @@ impl Connection {
     /// [`ping`](Self::ping).
     pub fn is_closed(&self) -> bool {
         // Whoever has the lock is using it.
-        self.0.try_lock().is_ok_and(|mut inner| inner.state != State::Idle || inner.wire.is_stale())
+        self.inner
+            .try_lock()
+            .is_ok_and(|mut inner| inner.state != State::Idle || inner.wire.is_stale())
     }
 
     /// Makes the server stop a call that was cancelled, after which the connection can be used
@@ -287,18 +299,18 @@ impl Connection {
     /// Fails if that isn't possible, or after many such calls, and then the connection stays
     /// closed. A server that waits for a lock doesn't listen, so give this a time limit.
     pub async fn recover(&self) -> Result<()> {
-        self.0.lock().await.recover().await
+        self.inner.lock().await.recover().await
     }
 
     async fn ready(&self) -> Result<MutexGuard<'_, Inner>> {
-        let inner = self.0.lock().await;
+        let inner = self.inner.lock().await;
         if inner.state == State::Idle { Ok(inner) } else { Err(Error::Closed) }
     }
 
     /// Whether something was changed or locked that isn't saved yet, as the server said with
     /// its last answer. Not while a call is running.
     pub fn in_transaction(&self) -> bool {
-        self.0.try_lock().is_ok_and(|inner| inner.in_transaction)
+        self.inner.try_lock().is_ok_and(|inner| inner.in_transaction)
     }
 
     /// Runs a query and returns all of its rows. For more rows than should be in memory at once,
@@ -484,7 +496,7 @@ impl Connection {
 
     /// Logs off, after undoing what wasn't saved.
     pub async fn close(self) -> Result<()> {
-        let mut inner = self.0.into_inner();
+        let mut inner = self.inner.into_inner();
         let result = if inner.state == State::Idle { inner.log_off().await } else { Ok(()) };
         inner.wire.shut_down().await;
         result
@@ -493,7 +505,7 @@ impl Connection {
     /// Makes the server stop what it is doing for this connection, and closes it. Everything
     /// that wasn't saved is undone.
     pub async fn abort(self) {
-        let mut inner = self.0.into_inner();
+        let mut inner = self.inner.into_inner();
         match inner.state {
             State::Idle => {
                 let _ = inner.log_off().await;
@@ -580,7 +592,7 @@ impl Inner {
             unused.extend((!wanted).then_some(*cursor));
             wanted
         });
-        let mut out = Output::default();
+        let mut out = Output { small_chunks: !self.caps.large_chunks, ..Output::default() };
         if !self.unused.is_empty() {
             let sequence = self.sequence();
             request::close_cursors(&mut out, &self.caps, sequence, &self.unused);
@@ -592,7 +604,7 @@ impl Inner {
     /// Sends a message and waits for the answer.
     async fn round(&mut self, message: Output, reply: &mut Reply) -> Result<()> {
         self.state = State::Sending;
-        self.wire.send(&message.0).await?;
+        self.wire.send(&message.data).await?;
         self.state = State::Waiting;
         reply.size = self.wire.receive(reply).await?;
         while std::mem::take(&mut reply.flushes) {
@@ -838,7 +850,7 @@ impl Inner {
         self.round(out, &mut reply).await?;
         self.running = 0;
         let cursor = if reply.end.cursor == 0 { cursor } else { reply.end.cursor };
-        let more = self.check(&mut reply, cursor, query)?;
+        let more = self.check(&mut reply, cursor, query).map_err(|e| e.of_batch(rows.len()))?;
 
         statement.cursor = cursor;
         statement.declared = declared;

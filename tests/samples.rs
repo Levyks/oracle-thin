@@ -41,7 +41,10 @@ async fn samples_print_what_was_recorded() {
     let user = format!("thin_samples_{}", std::process::id());
     let password = "Thin_samples_1";
     for sql in [
-        format!("CREATE USER {user} IDENTIFIED BY {password} QUOTA UNLIMITED ON users"),
+        format!(
+            "CREATE USER {user} IDENTIFIED BY {password}
+             DEFAULT TABLESPACE users QUOTA UNLIMITED ON users"
+        ),
         format!("GRANT CREATE SESSION, CREATE TABLE, CREATE PROCEDURE TO {user}"),
     ] {
         admin.execute(&sql, ()).await.unwrap();

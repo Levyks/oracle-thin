@@ -125,7 +125,9 @@ impl Execute<'_> {
         out.u8(1);
         out.zeros(5);
         // Counts of rows for each run of a batch.
-        out.zeros(3);
+        if caps.since_12_1() {
+            out.zeros(3);
+        }
         if caps.since_12_2() {
             out.zeros(5);
         }
@@ -150,7 +152,7 @@ impl Execute<'_> {
         for param in binds {
             declare(out, caps, self.declared[*param], false, 0);
         }
-        if binds.is_empty() { Ok(()) } else { self.write_rows(out) }
+        if binds.is_empty() { Ok(()) } else { self.write_rows(out, caps) }
     }
 
     /// The server still has the statement, and how its parameters were declared.
@@ -162,10 +164,10 @@ impl Execute<'_> {
         out.number(self.runs());
         out.number(if fetches { option::EXECUTE } else { 0 });
         out.number(u32::from(self.commits));
-        self.write_rows(out)
+        self.write_rows(out, caps)
     }
 
-    fn write_rows(&self, out: &mut Output) -> Result<()> {
+    fn write_rows(&self, out: &mut Output, caps: &Capabilities) -> Result<()> {
         // What `RETURNING` fills has no value to send, but what a block fills has an empty one.
         let sent = &self.parsed.binds[..self.parsed.sent];
         if sent.is_empty() {
@@ -173,7 +175,8 @@ impl Execute<'_> {
         }
         // The longest values have to be the last ones.
         let is_long = |param: usize| {
-            self.parsed.kind != StatementKind::PlSql && self.declared[param].size > 32_767
+            self.parsed.kind != StatementKind::PlSql
+                && self.declared[param].size > caps.longest_text
         };
         for row in self.rows {
             out.u8(message::ROW_DATA);

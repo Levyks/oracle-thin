@@ -145,6 +145,7 @@ struct PartialRow {
 
 impl Response for Reply {
     fn read(&mut self, input: &mut Input) -> Result<()> {
+        input.small_chunks = !self.caps.large_chunks;
         loop {
             if self.row.is_some() {
                 self.row(input)?;
@@ -332,7 +333,7 @@ impl Reply {
     fn chunks(&mut self, input: &mut Input) -> Result<Option<Vec<u8>>> {
         let long = self.long.get_or_insert_default();
         loop {
-            let length = input.size()?;
+            let length = input.chunk()?;
             if length == 0 {
                 input.mark();
                 return Ok(self.long.take());
@@ -572,8 +573,11 @@ impl Reply {
 
     fn error(&self, input: &mut Input) -> Result<End> {
         let status = input.number()?;
-        // The number of the call, the row, the error in its short form, and two of a batch.
-        input.skip_numbers(5)?;
+        input.skip_numbers(1)?;
+        // The rows and the code are here in a short form, which is all that old servers send.
+        let (short_rows, short_code) = (input.number()?, input.number()?);
+        // Two of a batch.
+        input.skip_numbers(2)?;
         let cursor = input.number()? as u16;
         let position = input.signed()?;
         // The type of the statement, and flags.
@@ -595,8 +599,11 @@ impl Reply {
                 return Err(Error::Protocol("a list of errors".to_owned()));
             }
         }
-        let code = input.number()? as u32;
-        let rows = input.number()?;
+        let (code, rows) = if self.caps.since_12_1() {
+            (input.number()? as u32, input.number()?)
+        } else {
+            (short_code as u32, short_rows)
+        };
         if self.caps.longer_ends() {
             input.skip_numbers(2)?;
         }

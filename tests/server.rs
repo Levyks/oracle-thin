@@ -286,8 +286,9 @@ async fn old_statements_are_closed() {
 #[tokio::test]
 async fn a_cancelled_call_stops() {
     let connection = connect().await;
-    let sid = "SELECT SYS_CONTEXT('USERENV', 'SID') FROM dual";
-    let sid = connection.execute(sid, &[]).await.unwrap().rows[0][0].clone();
+    // The next session may get the same number, but not the same serial number with it.
+    let own = "SELECT sid, serial# FROM v$session WHERE sid = SYS_CONTEXT('USERENV', 'SID')";
+    let own = connection.query_one(own, ()).await.unwrap().into_values();
     let endless = "SELECT COUNT(*) FROM all_objects, all_objects, all_objects";
     let call = connection.execute(endless, &[]);
     assert!(tokio::time::timeout(Duration::from_millis(500), call).await.is_err());
@@ -295,11 +296,8 @@ async fn a_cancelled_call_stops() {
     assert!(matches!(connection.execute("SELECT 1 FROM dual", &[]).await, Err(Error::Closed)));
 
     let other = connect().await;
-    let count = "SELECT COUNT(*) FROM v$session WHERE sid = :1";
-    let sessions = async || {
-        let result = other.execute(count, std::slice::from_ref(&sid)).await.unwrap();
-        result.rows[0][0].as_i64().unwrap()
-    };
+    let count = "SELECT COUNT(*) FROM v$session WHERE sid = :1 AND serial# = :2";
+    let sessions = async || other.query_one(count, &own).await.unwrap().get::<i64>(0).unwrap();
     assert_eq!(sessions().await, 1);
     connection.abort().await;
     for _ in 0..100 {
@@ -313,11 +311,11 @@ async fn a_cancelled_call_stops() {
 
 #[tokio::test]
 async fn json_as_text() {
+    let connection = connect().await;
     // The type is new in version 21, and servers send it as a BLOB to older drivers.
-    if common::is_older() {
+    if common::is_older() || common::lacks(&connection, [21, 0]) {
         return;
     }
-    let connection = connect().await;
     let nested = format!("{}1{}", "[".repeat(60), "]".repeat(60));
     let many: Vec<_> =
         (0..300).map(|i| format!("{{\"id\":{i},\"n{i}\":{i}.5,\"é\\n\":null}}")).collect();

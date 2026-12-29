@@ -323,7 +323,10 @@ async fn columns_that_cannot_be_read() {
 async fn what_blocks_fill() {
     let connection = connect().await;
     let boolean = Value::Out(OracleType::Boolean, 0);
-    for (value, expected) in [("NULL", None), ("TRUE", Some(true)), ("FALSE", Some(false))] {
+    // Before, only the database itself knows Booleans.
+    let booleans = if common::lacks(&connection, [12, 1]) { 0 } else { 3 };
+    let values = [("NULL", None), ("TRUE", Some(true)), ("FALSE", Some(false))];
+    for (value, expected) in values.into_iter().take(booleans) {
         let sql = format!("BEGIN :1 := {value}; END;");
         let result = connection.execute(&sql, std::slice::from_ref(&boolean)).await.unwrap();
         let found = match &result.outputs[0][0] {
@@ -348,10 +351,12 @@ async fn what_blocks_fill() {
     assert!(matches!(&both, Err(Error::Data(e)) if e.contains("Value::InOut")), "{both:?}");
     // Rows that a block returns without a place for them.
     let connection = connect().await;
-    let block = "DECLARE c SYS_REFCURSOR; BEGIN OPEN c FOR SELECT 1 FROM dual;
-                 DBMS_SQL.RETURN_RESULT(c); END;";
-    assert_eq!(connection.execute(block, &[]).await.unwrap_err().code(), Some(29_481));
-    assert_eq!(one(&connection, "SELECT 5 FROM dual").await.as_i64(), Some(5));
+    if !common::lacks(&connection, [12, 1]) {
+        let block = "DECLARE c SYS_REFCURSOR; BEGIN OPEN c FOR SELECT 1 FROM dual;
+                     DBMS_SQL.RETURN_RESULT(c); END;";
+        assert_eq!(connection.execute(block, &[]).await.unwrap_err().code(), Some(29_481));
+        assert_eq!(one(&connection, "SELECT 5 FROM dual").await.as_i64(), Some(5));
+    }
     // Its value would come in the zone of the database, which isn't UTC everywhere.
     let local = [place(OracleType::TimestampLtz)];
     let local = connection.execute("BEGIN :1 := SYSTIMESTAMP; END;", &local).await;
@@ -360,7 +365,12 @@ async fn what_blocks_fill() {
 
 #[tokio::test]
 async fn returning_in_a_function() {
-    with_table(connect().await, "id NUMBER, b NUMBER", async |connection, table| {
+    let connection = connect().await;
+    // There is no such function before.
+    if common::lacks(&connection, [12, 1]) {
+        return;
+    }
+    with_table(connection, "id NUMBER, b NUMBER", async |connection, table| {
         let sql = format!(
             "INSERT ALL WHEN JSON_VALUE(:1, '$.a' RETURNING NUMBER) = 5 THEN
              INTO {table} (id) VALUES (:2) SELECT 1 FROM dual"

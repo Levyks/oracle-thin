@@ -15,11 +15,13 @@ pub struct Input {
     data: Vec<u8>,
     at: usize,
     mark: usize,
+    /// See [`Capabilities::large_chunks`](crate::capabilities::Capabilities).
+    pub small_chunks: bool,
 }
 
 impl Input {
     pub fn new(data: Vec<u8>) -> Self {
-        Input { data, at: 0, mark: 0 }
+        Input { data, ..Input::default() }
     }
 
     pub fn extend(&mut self, more: &[u8]) {
@@ -136,7 +138,7 @@ impl Input {
             Some(Length::Chunked) => {
                 let mut all = Vec::new();
                 loop {
-                    let length = self.size()?;
+                    let length = self.chunk()?;
                     if length == 0 {
                         return Ok(Some(all));
                     }
@@ -144,6 +146,11 @@ impl Input {
                 }
             }
         }
+    }
+
+    /// The length of the next piece of a long value. The last one is 0.
+    pub fn chunk(&mut self) -> Result<usize> {
+        if self.small_chunks { self.u8().map(usize::from) } else { self.size() }
     }
 
     /// A value that has a second length in front, which is 0 if the rest isn't there.
@@ -168,31 +175,35 @@ pub fn text(bytes: Vec<u8>) -> Result<String> {
 
 /// A message to send.
 #[derive(Debug, Default)]
-pub struct Output(pub Vec<u8>);
+pub struct Output {
+    pub data: Vec<u8>,
+    /// See [`Input::small_chunks`].
+    pub small_chunks: bool,
+}
 
 impl Output {
     pub fn u8(&mut self, value: u8) {
-        self.0.push(value);
+        self.data.push(value);
     }
 
     pub fn u16(&mut self, value: u16) {
-        self.0.extend_from_slice(&value.to_be_bytes());
+        self.data.extend_from_slice(&value.to_be_bytes());
     }
 
     pub fn u16_le(&mut self, value: u16) {
-        self.0.extend_from_slice(&value.to_le_bytes());
+        self.data.extend_from_slice(&value.to_le_bytes());
     }
 
     pub fn u32(&mut self, value: u32) {
-        self.0.extend_from_slice(&value.to_be_bytes());
+        self.data.extend_from_slice(&value.to_be_bytes());
     }
 
     pub fn raw(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        self.data.extend_from_slice(bytes);
     }
 
     pub fn zeros(&mut self, count: usize) {
-        self.0.resize(self.0.len() + count, 0);
+        self.data.resize(self.data.len() + count, 0);
     }
 
     /// A number with its length in front.
@@ -221,14 +232,20 @@ impl Output {
 
     /// A value with its length in front.
     pub fn bytes(&mut self, bytes: &[u8]) {
-        const CHUNK: usize = 32_767;
+        const LARGE: usize = 32_767;
+        /// What other drivers use for old servers.
+        const SMALL: usize = 64;
         if bytes.len() <= SHORT {
             self.u8(bytes.len() as u8);
             return self.raw(bytes);
         }
         self.u8(CHUNKED);
-        for chunk in bytes.chunks(CHUNK) {
-            self.size(chunk.len());
+        for chunk in bytes.chunks(if self.small_chunks { SMALL } else { LARGE }) {
+            if self.small_chunks {
+                self.u8(chunk.len() as u8);
+            } else {
+                self.size(chunk.len());
+            }
             self.raw(chunk);
         }
         self.u8(0);
@@ -255,7 +272,7 @@ mod tests {
         for value in [0, 1, 255, 256, 65_535, 65_536, 1 << 32, 1 << 62] {
             let mut out = Output::default();
             out.number(value);
-            assert_eq!(Input::new(out.0).number().unwrap(), value);
+            assert_eq!(Input::new(out.data).number().unwrap(), value);
         }
         assert_eq!(Input::new(vec![0x81, 5]).signed().unwrap(), -5);
     }
@@ -266,7 +283,7 @@ mod tests {
             let value = vec![7; size];
             let mut out = Output::default();
             out.bytes(&value);
-            assert_eq!(Input::new(out.0).bytes().unwrap(), Some(value));
+            assert_eq!(Input::new(out.data).bytes().unwrap(), Some(value));
         }
         assert_eq!(Input::new(vec![255]).bytes().unwrap(), None);
     }

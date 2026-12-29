@@ -18,7 +18,7 @@ use crate::value::{ColumnInfo, OracleType, Row, Value};
 use crate::wire::Response;
 use crate::{Config, Connection, crypto, oson};
 
-const VERSIONS: [&str; 2] = ["21", "23"];
+const VERSIONS: [&str; 3] = ["11", "21", "23"];
 
 fn folder() -> PathBuf {
     [env!("CARGO_MANIFEST_DIR"), "tests", "recorded"].iter().collect()
@@ -65,15 +65,22 @@ async fn proxy(server: String, answers: Arc<Mutex<Vec<Vec<u8>>>>) -> u16 {
                 let mut answers = answers.lock().unwrap();
                 answers.last_mut().unwrap().extend_from_slice(&payload[2..]);
             }
-            long |= kind == 2;
+            // Since 12.1, once the server accepted.
+            long |= kind == 2 && payload[..2] >= 315_u16.to_be_bytes()[..];
             let _ = to_client.write_all(&[&header[..], &payload].concat()).await;
         }
     });
     port
 }
 
-const TABLE: &str = "CREATE TABLE thin_recorded (id NUMBER, text VARCHAR2(4000), c CLOB, b BLOB,
-                     j JSON, l LONG) TABLESPACE users";
+/// `JSON` is a type of its own since 21, and a text before.
+fn table(version: &str) -> String {
+    let json = if version == "11" { "CLOB" } else { "JSON" };
+    format!(
+        "CREATE TABLE thin_recorded (id NUMBER, text VARCHAR2(4000), c CLOB, b BLOB, j {json}, l LONG)
+         TABLESPACE users"
+    )
+}
 const ROWS: &str = "SELECT LEVEL, RPAD('x', MOD(LEVEL, 7) * 5, 'é€😀'), NULL AS nothing,
     MOD(LEVEL, 3) AS often, DATE '2026-01-02', TIMESTAMP '2026-01-02 03:04:05.5 -03:30' AS at,
     CAST(LEVEL / 4 AS BINARY_DOUBLE), HEXTORAW('00ff'), ROWID, INTERVAL '1 02:03:04.5' DAY TO SECOND,
@@ -84,8 +91,11 @@ const LONG: &str = "SELECT id, l, text FROM thin_recorded ORDER BY id";
 const RETURNED: &str = "UPDATE thin_recorded SET id = id + 1 RETURNING id, text, HEXTORAW('00ff'),
                         CAST(id AS BINARY_DOUBLE), DATE '2026-01-02' INTO :1, :2, :3, :4, :5";
 const RETURNED_LOBS: &str = "UPDATE thin_recorded SET id = id RETURNING c, b INTO :1, :2";
-const FILLED: &str =
-    "BEGIN :1 := RPAD('é', 900, 'x'); :2 := 7; :3 := NULL; :4 := NULL; :5 := TRUE; END;";
+/// The last one is a Boolean, which blocks have for others since 12.1.
+fn filled_by(version: &str) -> String {
+    let last = if version == "11" { "'TRUE'" } else { "TRUE" };
+    format!("BEGIN :1 := RPAD('é', 900, 'x'); :2 := 7; :3 := NULL; :4 := NULL; :5 := {last}; END;")
+}
 
 fn out(ty: OracleType) -> Value {
     Value::Out(ty, 32_767)
@@ -97,9 +107,10 @@ fn returned() -> Vec<Value> {
 fn returned_lobs() -> Vec<Value> {
     [OracleType::Clob, OracleType::Blob].map(out).to_vec()
 }
-fn filled() -> Vec<Value> {
+fn filled(version: &str) -> Vec<Value> {
     use OracleType::*;
-    [Varchar, Number, Varchar, Boolean, Boolean].map(out).to_vec()
+    let last = if version == "11" { Varchar } else { Boolean };
+    [Varchar, Number, Varchar, last, last].map(out).to_vec()
 }
 
 #[tokio::test]
@@ -112,7 +123,8 @@ async fn record() {
     let (server, service) = address.split_once('/').unwrap();
     let answers = Arc::new(Mutex::new(Vec::new()));
     let port = proxy(server.to_owned(), Arc::clone(&answers)).await;
-    let config = Config::new("127.0.0.1", port, service, user, password).inline_lobs(true);
+    let config = Config::new("127.0.0.1", port, service, user, password);
+    let config = config.inline_lobs(true).first_rows(100);
     let connection = Connection::connect_with(config).await.unwrap();
     std::fs::create_dir_all(folder()).unwrap();
     let save = |names: &[&str]| {
@@ -131,7 +143,7 @@ async fn record() {
     connection.fetch_more(&result, 100).await.unwrap();
     save(&["rows", "more"]);
     let _ = connection.execute("DROP TABLE thin_recorded PURGE", &[]).await;
-    connection.execute(TABLE, &[]).await.unwrap();
+    connection.execute(&table(&version), &[]).await.unwrap();
     for id in 0..4_usize {
         let text = |length: usize| Value::from("aé€😀".repeat(length * id));
         let values = [
@@ -156,7 +168,7 @@ async fn record() {
     save(&["returned"]);
     connection.execute(RETURNED_LOBS, &returned_lobs()).await.unwrap();
     save(&["returned-lobs", "read"]);
-    connection.execute(FILLED, &filled()).await.unwrap();
+    connection.execute(&filled_by(&version), &filled(&version)).await.unwrap();
     save(&["filled"]);
     let lob = connection.create_lob(&"x".into()).await.unwrap();
     save(&["create"]);
@@ -243,9 +255,10 @@ fn cases() -> Vec<Case> {
         add("returned-lobs", answer(|| Asked::Returned(places(&returned_lobs()))));
         add(
             "filled",
-            answer(|| Asked::Filled {
-                places: places(&filled()),
-                ways: (1..6).map(|n| (n, crate::reply::Way::Out)).collect(),
+            Box::new(move || {
+                let places = places(&filled(version));
+                let ways = (1..6).map(|n| (n, crate::reply::Way::Out)).collect();
+                Reply::new(caps, Asked::Filled { places, ways }, [].into())
             }),
         );
         let read = Operation::Read { offset: 1, amount: 1 };
@@ -326,7 +339,10 @@ fn what_was_recorded() {
         assert!(returned.outputs[1][0].is_null());
         let filled = find("filled");
         assert!(filled.outputs[2][0].is_null() && filled.outputs[3][0].is_null());
-        assert!(matches!(filled.outputs[4][0], Value::Boolean(true)));
+        match &filled.outputs[4][0] {
+            Value::Boolean(is) => assert!(is),
+            other => assert_eq!((version, other.as_str()), ("11", Some("TRUE"))),
+        }
         assert_eq!(find("error").end.error.unwrap().code, 942);
     }
 }
@@ -425,7 +441,7 @@ fn hostile_answers() {
 fn hostile_logins() {
     let mut random = Random(8);
     for _ in 0..5000 {
-        let version = VERSIONS[random.next(2)];
+        let version = VERSIONS[random.next(3)];
         for (name, reads) in [
             ("protocol", (|input| handshake::protocol(input).map(drop)) as fn(&mut Input) -> _),
             ("types", handshake::data_types),
@@ -442,7 +458,7 @@ fn hostile_logins() {
         for (name, value) in [("AUTH_SESSKEY", "00FF"), ("AUTH_VFR_DATA", "AB")] {
             let mut pair = crate::buffer::Output::default();
             pair.pair(name, value, 0x4815);
-            pairs.extend(pair.0);
+            pairs.extend(pair.data);
         }
         let _ = read(Reply::new(caps, Asked::LogIn, [].into()), &[&random.change(&pairs)]);
         let mut hex = |most| crypto::hex(&random.bytes(most));

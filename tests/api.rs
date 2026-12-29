@@ -255,6 +255,48 @@ async fn commits_at_once() {
 }
 
 #[tokio::test]
+async fn how_much_of_a_list_worked() {
+    let columns = "id NUMBER PRIMARY KEY, small NUMBER(3)";
+    with_table(connect().await, columns, async |connection, table| {
+        let list = |values: &[i64]| values.iter().map(|v| (*v,)).collect::<Vec<_>>();
+        for (sql, values, worked, rows) in [
+            ("INSERT INTO t VALUES (:1, 1)", &[1, 2, 1, 4, 5][..], 2, 2),
+            ("INSERT INTO t VALUES (:1, 1)", &[1, 1], 1, 1),
+            ("INSERT INTO t VALUES (1 / :1, 1)", &[0, 1], 0, 0),
+            ("INSERT INTO t VALUES (:1, :1)", &[1, 2, 5000, 4], 2, 2),
+            (
+                "INSERT INTO t SELECT :1 * 10 + LEVEL, 1 FROM dual CONNECT BY LEVEL <= 3",
+                &[1, 2, 1, 4],
+                2,
+                6,
+            ),
+            ("BEGIN INSERT INTO t VALUES (:1, 1); END;", &[1, 2, 1, 4], 2, 2),
+            ("DELETE FROM t WHERE id = 1 / :1", &[1, 2, 0], 2, 0),
+        ] {
+            let sql = sql.replace(" t ", &format!(" {table} "));
+            let Err(Error::Oracle(e)) = connection.execute_batch(&sql, list(values)).await else {
+                panic!("one of them can't work: {sql}");
+            };
+            let count = connection.query_one(&format!("SELECT COUNT(*) FROM {table}"), ()).await;
+            let count = count.unwrap().get::<u64>(0).unwrap();
+            assert_eq!((e.worked, count), (worked, rows), "{sql}");
+            if !sql.starts_with("BEGIN") {
+                assert_eq!(e.rows_affected, rows, "{sql}");
+            }
+            connection.rollback().await.unwrap();
+        }
+        // It writes everything at once, or nothing.
+        let sql = format!("INSERT /*+ APPEND_VALUES */ INTO {table} VALUES (:1, 1)");
+        let error = connection.execute_batch(&sql, list(&[1, 2, 1, 4])).await.unwrap_err();
+        assert_eq!(error.code(), Some(1));
+        let Error::Oracle(e) = error else { panic!("it is from the server") };
+        connection.rollback().await.unwrap();
+        assert!(e.worked < 4, "{e:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn first_rows() {
     let sql = "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000";
     for first in [1, 7, 1000, 5000] {
@@ -304,18 +346,33 @@ async fn pools() {
     .await;
 }
 
-#[cfg(all(feature = "json", feature = "uuid"))]
+#[cfg(feature = "uuid")]
 #[tokio::test]
-async fn json_and_uuids() {
-    let columns = "id RAW(16), data VARCHAR2(4000) CHECK (data IS JSON)";
-    with_table(connect().await, columns, async |connection, table| {
+async fn uuids() {
+    with_table(connect().await, "id RAW(16)", async |connection, table| {
         let id = uuid::Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
-        let data = serde_json::json!({ "a": [1, 2.5, null], "é": "x" });
-        let insert = format!("INSERT INTO {table} VALUES (:1, :2)");
-        connection.execute(&insert, (id, data.clone())).await.unwrap();
-        let sql = format!("SELECT id, data FROM {table} WHERE id = :1");
+        connection.execute(&format!("INSERT INTO {table} VALUES (:1)"), (id,)).await.unwrap();
+        let sql = format!("SELECT id, RAWTOHEX(id) FROM {table} WHERE id = :1");
         let row = connection.query_one(&sql, (id,)).await.unwrap();
-        assert_eq!(row.read::<(uuid::Uuid, serde_json::Value)>().unwrap(), (id, data));
+        let text = id.simple().to_string().to_uppercase();
+        assert_eq!(row.read::<(uuid::Uuid, String)>().unwrap(), (id, text));
+    })
+    .await;
+}
+
+#[cfg(feature = "json")]
+#[tokio::test]
+async fn json() {
+    let connection = connect().await;
+    let check = if common::lacks(&connection, [12, 1]) { "" } else { "CHECK (data IS JSON)" };
+    with_table(connection, &format!("data CLOB {check}"), async |_, table| {
+        let connection = Connection::connect_with(common::config().inline_lobs(true));
+        let connection = connection.await.unwrap();
+        let data = serde_json::json!({ "a": [1, 2.5, null], "é": "x" });
+        let insert = format!("INSERT INTO {table} VALUES (:1)");
+        connection.execute(&insert, (data.clone(),)).await.unwrap();
+        let row = connection.query_one(&format!("SELECT data FROM {table}"), ()).await.unwrap();
+        assert_eq!(row.get::<serde_json::Value>(0).unwrap(), data);
     })
     .await;
 }

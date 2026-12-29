@@ -12,12 +12,22 @@ pub struct Capabilities {
     server: u8,
     /// Whether `NCHAR` is UTF-16, and not UTF-8.
     pub national_utf16: bool,
+    /// The most bytes of a text in SQL. A longer one is sent like a `LONG`.
+    pub longest_text: u32,
+    /// Whether the pieces of a long value can be longer than a byte says.
+    pub large_chunks: bool,
 }
 
 impl Capabilities {
-    pub fn new(server: &[u8], national_charset: u16) -> Self {
+    /// `server` is what it could do when it was compiled, and `running` what it can do as it runs.
+    pub fn new(server: &[u8], running: &[u8], national_charset: u16) -> Self {
+        let has = |place: usize, flag| server.get(place).is_some_and(|b: &u8| b & flag != 0);
+        let large_chunks = has(37, 0x20);
         let server = server.get(7).copied().unwrap_or_default();
+        let long = running.get(6).is_some_and(|b| b & 0x04 != 0);
         Capabilities {
+            longest_text: if long { 32_767 } else { 4000 },
+            large_chunks,
             field_version: server.min(FIELD_VERSION),
             server,
             national_utf16: national_charset == 2000,
@@ -27,6 +37,11 @@ impl Capabilities {
     /// Speaks as an older driver does, so that the server does too.
     pub fn at_most(self, field_version: u8) -> Self {
         Capabilities { field_version: self.field_version.min(field_version), ..self }
+    }
+
+    /// Version 11.2 has 6. The end of a call has more since then, and so has a statement.
+    pub fn since_12_1(&self) -> bool {
+        self.field_version >= 7
     }
 
     pub fn since_12_2(&self) -> bool {
@@ -87,7 +102,7 @@ impl Capabilities {
             (27, 1),
             (34, 12),
             // Large chunks. A block that returns the rows of a cursor is an error of its own.
-            (37, 0x20 | 0x80 | 0x08),
+            (37, if self.large_chunks { 0x20 | 0x80 | 0x08 } else { 0 }),
             (39, 8),
             (40, 0x04 | 0x40),
             (42, 0x01 | 0x04),

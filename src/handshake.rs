@@ -17,8 +17,10 @@ use crate::wire::{Packet, Wire, packet};
 
 const DRIVER: &str = concat!("oracle-thin : ", env!("CARGO_PKG_VERSION"));
 
-/// The version of the protocol of Oracle 12.1, which gave packets longer lengths.
-const OLDEST: u16 = 315;
+/// The version of the protocol of Oracle 11.
+const OLDEST: u16 = 314;
+/// That of Oracle 12.1, which gave packets longer lengths.
+const LONG_LENGTHS: u16 = 315;
 const NEWEST: u16 = 319;
 
 async fn open(config: &Config, host: &str, port: u16) -> Result<Wire> {
@@ -64,7 +66,7 @@ fn connect_packet(config: &Config, descriptor: &str) -> Vec<u8> {
     out.u32(config.packet_size);
     out.u32(65_535);
     out.zeros(8);
-    out.0
+    out.data
 }
 
 /// Finds the server, which may be somewhere else than the one that was asked.
@@ -79,7 +81,8 @@ async fn find(config: &Config) -> Result<Wire> {
         let mut input = Input::new(payload);
         match kind {
             packet::ACCEPT => {
-                wire.accepted(true, accepted(&mut input)?);
+                let (long_lengths, size) = accepted(&mut input)?;
+                wire.accepted(long_lengths, size);
                 return Ok(wire);
             }
             packet::REFUSE => return Err(refused(&mut input)?),
@@ -106,21 +109,27 @@ async fn find(config: &Config) -> Result<Wire> {
     Err(Error::Protocol("too many redirects".to_owned()))
 }
 
-/// Reads how large packets may be, if this driver can go on.
-pub fn accepted(input: &mut Input) -> Result<usize> {
+/// Reads whether the lengths of packets are long ones, and how large packets may be, if this
+/// driver can go on.
+pub fn accepted(input: &mut Input) -> Result<(bool, usize)> {
     let version = input.u16()?;
     if version < OLDEST {
-        let message = "the server is older than Oracle 12.1".to_owned();
+        let message = "the server is older than Oracle 11".to_owned();
         return Err(Error::Refused { code: None, message });
     }
-    input.skip(12)?;
+    input.skip(2)?;
+    let short_size = input.u16()?;
+    input.skip(8)?;
     if input.u8()? & 0x10 != 0 {
         let message = "the server insists on Oracle's own encryption, which this driver doesn't \
                        have; TLS works";
         return Err(Error::Refused { code: Some(12660), message: message.to_owned() });
     }
+    if version < LONG_LENGTHS {
+        return Ok((false, short_size.into()));
+    }
     input.skip(9)?;
-    Ok(input.u32()? as usize)
+    Ok((true, input.u32()? as usize))
 }
 
 /// Reads why the server refused the connection.
@@ -193,8 +202,8 @@ pub fn protocol(input: &mut Input) -> Result<Capabilities> {
     let place = 6 + usize::from(at(5)) + usize::from(at(6)) + 3;
     let national = u16::from_be_bytes([at(place), at(place + 1)]);
     let compile_time = input.bytes()?.unwrap_or_default();
-    input.bytes()?;
-    Ok(Capabilities::new(&compile_time, national))
+    let run_time = input.bytes()?.unwrap_or_default();
+    Ok(Capabilities::new(&compile_time, &run_time, national))
 }
 
 /// Reads which types the server knows, which says nothing new.
@@ -216,7 +225,7 @@ async fn negotiate(wire: &mut Wire, config: &Config) -> Result<Capabilities> {
     out.raw(&[message::PROTOCOL, 6, 0]);
     out.raw(DRIVER.as_bytes());
     out.u8(0);
-    wire.send(&out.0).await?;
+    wire.send(&out.data).await?;
     let mut found = None;
     wire.receive(&mut |input: &mut Input| -> Result<()> {
         found = Some(protocol(input)?);
@@ -235,7 +244,7 @@ async fn negotiate(wire: &mut Wire, config: &Config) -> Result<Capabilities> {
     out.bytes(&caps.compile_time());
     out.bytes(&Capabilities::RUN_TIME);
     types::write(&mut out);
-    wire.send(&out.0).await?;
+    wire.send(&out.data).await?;
     wire.receive(&mut data_types).await?;
     Ok(caps)
 }
@@ -259,7 +268,7 @@ async fn log_in_step(
     const LOG_ON: u32 = 0x1;
     const WITH_PASSWORD: u32 = 0x100;
     let last = code == function::LOG_IN;
-    let mut out = Output::default();
+    let mut out = Output { small_chunks: !caps.large_chunks, ..Output::default() };
     call(&mut out, &caps, code, if last { 2 } else { 1 });
     out.pointer(user.len());
     out.number(if last { LOG_ON | WITH_PASSWORD } else { LOG_ON });
@@ -267,7 +276,7 @@ async fn log_in_step(
     out.raw(&[1, 1]);
     out.bytes(user.as_bytes());
     pairs.iter().for_each(|(name, value, flag)| out.pair(name, value, *flag));
-    wire.send(&out.0).await?;
+    wire.send(&out.data).await?;
     let mut reply = Reply::new(caps, Asked::LogIn, [].into());
     wire.receive(&mut reply).await?;
     match reply.end.error {
@@ -276,7 +285,8 @@ async fn log_in_step(
     }
 }
 
-async fn log_in(wire: &mut Wire, caps: Capabilities, config: &Config) -> Result<()> {
+/// Returns the version of the server.
+async fn log_in(wire: &mut Wire, caps: Capabilities, config: &Config) -> Result<[u8; 5]> {
     let user = user(&config.username);
     if user.is_empty() {
         return Err(Error::Config("the connection needs a user".to_owned()));
@@ -340,15 +350,28 @@ async fn log_in(wire: &mut Wire, caps: Capabilities, config: &Config) -> Result<
     let last = log_in_step(wire, caps, function::LOG_IN, &user, &pairs).await?;
     let response = last.iter().find(|(name, ..)| name == "AUTH_SVR_RESPONSE");
     // Without it, this may be anybody who wants to be told what the program saves.
-    answer.check(response.map_or("", |(_, response, _)| response))
+    answer.check(response.map_or("", |(_, response, _)| response))?;
+    let number = last.iter().find(|(name, ..)| name == "AUTH_VERSION_NO");
+    Ok(version(number.and_then(|(_, number, _)| number.parse().ok()).unwrap_or_default()))
 }
 
-pub async fn connect(config: &Config) -> Result<(Wire, Capabilities)> {
+/// Takes a version apart, which has other sizes for its parts since 18.
+fn version(number: u32) -> [u8; 5] {
+    let part = |shift: u32, bits: u32| (number >> shift & ((1 << bits) - 1)) as u8;
+    let first = part(24, 8);
+    if first >= 18 {
+        [first, part(16, 8), part(12, 4), part(4, 8), part(0, 4)]
+    } else {
+        [first, part(20, 4), part(12, 8), part(8, 4), part(0, 8)]
+    }
+}
+
+pub async fn connect(config: &Config) -> Result<(Wire, Capabilities, [u8; 5])> {
     let work = async {
         let mut wire = find(config).await?;
         let caps = negotiate(&mut wire, config).await?;
-        log_in(&mut wire, caps, config).await?;
-        Ok((wire, caps))
+        let version = log_in(&mut wire, caps, config).await?;
+        Ok((wire, caps, version))
     };
     tokio::time::timeout(config.connect_timeout, work).await.map_err(|_| Error::Timeout)?
 }
@@ -371,8 +394,16 @@ mod tests {
             pairs.iter().for_each(|(name, value, flag)| out.pair(name, value, *flag));
             out.u8(message::STATUS);
             out.zeros(2);
-            wire.send(&out.0).await.unwrap();
+            wire.send(&out.data).await.unwrap();
         }
+    }
+
+    #[test]
+    fn versions() {
+        // From `v$version` and what these servers sent.
+        assert_eq!(version(0x0b20_0200), [11, 2, 0, 2, 0]);
+        assert_eq!(version(0x1300_0000), [19, 0, 0, 0, 0]);
+        assert_eq!(version(0x1316_0000), [19, 22, 0, 0, 0]);
     }
 
     /// Whoever answers has to know the password too.
@@ -389,7 +420,7 @@ mod tests {
             let last = proof.clone().map(|proof| ("AUTH_SVR_RESPONSE", proof, 0));
             let server = tokio::spawn(answer(listener, [first, last.into_iter().collect()]));
             let mut wire = Wire::new(Box::new(stream));
-            let result = log_in(&mut wire, Capabilities::new(&[], 0), &config).await;
+            let result = log_in(&mut wire, Capabilities::new(&[], &[], 0), &config).await;
             assert!(matches!(result, Err(Error::Authentication(_))), "{proof:?}: {result:?}");
             server.await.unwrap();
         }
