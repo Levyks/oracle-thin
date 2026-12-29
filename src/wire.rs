@@ -174,7 +174,10 @@ impl Wire {
     /// The same with something said about the message in its packets.
     pub async fn send_with(&mut self, flags: u16, message: &[u8]) -> Result<()> {
         const FLAGS: usize = 2;
-        let most = self.size - HEADER - FLAGS;
+        /// The server reads a packet to its end before it works on it, so with larger ones it starts
+        /// later, and a list of 50,000 rows takes a quarter longer.
+        const LARGEST: usize = 0x8000;
+        let most = self.size.min(LARGEST) - HEADER - FLAGS;
         /// Copies of large messages would need much memory. Larger pieces than this are slower on
         /// Windows.
         const AT_ONCE: usize = 0x1_0000;
