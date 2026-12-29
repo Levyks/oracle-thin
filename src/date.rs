@@ -127,6 +127,51 @@ impl DateTime {
         }
     }
 
+    /// Seconds since 1970. For a date before 1582, this is about the day with the same year, month
+    /// and day in the calendar of today. `None` if there is no such day there.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn unix_seconds(&self) -> Option<i64> {
+        // There is no year 0 in Oracle, which is the one before 1 here.
+        let year = i64::from(self.year) + i64::from(self.year < 0);
+        let (month, day) = (i64::from(self.month), i64::from(self.day));
+        // Years that begin in March, so that a leap day is their last one.
+        let shifted = year - i64::from(month <= 2);
+        let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+        let days = shifted * 365 + shifted.div_euclid(4) - shifted.div_euclid(100)
+            + shifted.div_euclid(400)
+            + of_year
+            - 719_468;
+        let time = (i64::from(self.hour) * 60 + i64::from(self.minute)) * 60;
+        let seconds = days * 86_400 + time + i64::from(self.second);
+        let same = Self::from_unix(seconds, 0)?;
+        ((same.month, same.day) == (self.month, self.day)).then_some(seconds)
+    }
+
+    /// The other way round, without a zone. `None` if the year doesn't fit.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn from_unix(seconds: i64, nanosecond: u32) -> Option<Self> {
+        let days = seconds.div_euclid(86_400) + 719_468;
+        let of_day = seconds.rem_euclid(86_400) as u32;
+        let era = days.div_euclid(146_097);
+        let of_era = days.rem_euclid(146_097);
+        let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+        let of_year = of_era - (365 * year + year / 4 - year / 100);
+        let month = (5 * of_year + 2) / 153;
+        let day = of_year - (153 * month + 2) / 5 + 1;
+        let month = if month < 10 { month + 3 } else { month - 9 };
+        let year = year + era * 400 + i64::from(month <= 2);
+        Some(DateTime {
+            year: i16::try_from(if year <= 0 { year - 1 } else { year }).ok()?,
+            month: month as u8,
+            day: day as u8,
+            hour: (of_day / 3600) as u8,
+            minute: (of_day / 60 % 60) as u8,
+            second: (of_day % 60) as u8,
+            nanosecond,
+            zone: None,
+        })
+    }
+
     /// The bytes of a `DATE`, which are the first ones of the other types too.
     pub(crate) fn date_bytes(&self) -> [u8; 7] {
         let part = |number: i16| (number + 100) as u8;
@@ -275,6 +320,42 @@ mod tests {
         assert_eq!(back([1900, 2, 28, 23, 0], -180), [1900, 3, 1, 2, 0]);
         assert_eq!(back([2025, 12, 31, 21, 0], -180), [2026, 1, 1, 0, 0]);
         assert_eq!(back([2026, 5, 4, 12, 0], 0), [2026, 5, 4, 12, 0]);
+    }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn since_1970() {
+        let at = |year, month, day| DateTime {
+            year,
+            month,
+            day,
+            hour: 1,
+            minute: 2,
+            second: 3,
+            nanosecond: 0,
+            zone: None,
+        };
+        // From `date -u -d ... +%s`.
+        for (date, seconds) in [
+            (at(1970, 1, 1), 3723),
+            (at(2026, 5, 4), 1_777_856_523),
+            (at(2024, 2, 29), 1_709_168_523),
+            (at(1969, 12, 31), -82_677),
+            (at(1600, 3, 1), -11_670_908_277),
+            (at(9999, 12, 31), 253_402_218_123),
+        ] {
+            assert_eq!(date.unix_seconds(), Some(seconds), "{date}");
+            assert_eq!(DateTime::from_unix(seconds, 0), Some(date));
+        }
+        for year in [-4712, -1, 1, 4, 100, 1582, 1900, 2000] {
+            for (month, day) in [(1, 1), (2, 28), (3, 1), (12, 31)] {
+                let date = at(year, month, day);
+                assert_eq!(DateTime::from_unix(date.unix_seconds().unwrap(), 0), Some(date));
+            }
+        }
+        // Only Oracle's calendar has this day.
+        assert_eq!(at(1500, 2, 29).unix_seconds(), None);
+        assert_eq!(DateTime::from_unix(i64::MAX / 2, 0), None);
     }
 
     #[test]

@@ -607,3 +607,104 @@ impl Reader<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params;
+
+    fn made(name: &str, id: u8, shape: Shape, above: Option<ObjectType>, last: bool) -> ObjectType {
+        ObjectType::new(name.to_owned(), vec![id; 16], 1, shape, above, last)
+    }
+
+    /// A type with everything in it that has a way of its own to be written.
+    fn person() -> (ObjectType, HashMap<String, ObjectType>) {
+        let plain = |ty| Kind::Plain { ty, wide: false };
+        let attribute = |name: &str, kind| Attribute { name: name.to_owned(), kind };
+        let shape = vec![attribute("AREA", plain(OracleType::Number))];
+        let shape = made("SHAPE", 1, Shape::Object(shape), None, false);
+        let rest = vec![
+            attribute("AREA", plain(OracleType::Number)),
+            attribute("LABEL", Kind::Plain { ty: OracleType::Varchar, wide: true }),
+        ];
+        let boxed = made("BOX", 2, Shape::Object(rest), Some(shape.clone()), true);
+        let home = made(
+            "HOME",
+            3,
+            Shape::Object(vec![attribute("STREET", plain(OracleType::Varchar))]),
+            None,
+            true,
+        );
+        let list = made("SHAPES", 4, Shape::List(Kind::Object(shape.clone())), None, true);
+        let map = made("COUNTS", 5, Shape::Map(plain(OracleType::BinaryInteger)), None, true);
+        let person = made(
+            "PERSON",
+            6,
+            Shape::Object(vec![
+                attribute("NAME", plain(OracleType::Varchar)),
+                attribute("BORN", plain(OracleType::Date)),
+                attribute("HOME", Kind::Object(home)),
+                attribute("ONE", Kind::Object(shape.clone())),
+                attribute("SHAPES", Kind::Object(list)),
+                attribute("COUNTS", Kind::Object(map)),
+                attribute("PAID", plain(OracleType::Boolean)),
+            ]),
+            None,
+            true,
+        );
+        let known = [shape, boxed].into_iter().map(|ty| (ty.name().to_owned(), ty)).collect();
+        (person, known)
+    }
+
+    fn full(person: &ObjectType, known: &HashMap<String, ObjectType>) -> Object {
+        let part = |name: &str| person.attribute_type(name).unwrap();
+        let shape = known["SHAPE"].object(params! { area: 5 }).unwrap();
+        let boxed = known["BOX"].object(params! { area: 7, label: "é😀" }).unwrap();
+        person
+            .object(params! {
+                name: "x".repeat(300),
+                home: part("home").object(params! { street: "Main St" }).unwrap(),
+                one: boxed.clone(),
+                shapes: part("shapes").list([Some(shape), None, Some(boxed)]).unwrap(),
+                counts: part("counts").map([(-5, 1), (7, -2)]).unwrap(),
+                paid: true,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn there_and_back() {
+        let (person, known) = person();
+        let none = person.object(params! { paid: false }).unwrap();
+        for object in [full(&person, &known), none] {
+            let image = Image { id: Vec::new(), bytes: object.to_image().unwrap() };
+            let back = image.read(&person, 0, &known).unwrap().unwrap();
+            assert_eq!(
+                format!("{back:?}").replace("Number", ""),
+                format!("{object:?}").replace("Integer", "")
+            );
+        }
+        // Without knowing the type below, it says which one is missing.
+        let image = Image { id: Vec::new(), bytes: full(&person, &known).to_image().unwrap() };
+        assert_eq!(image.read(&person, 0, &HashMap::new()).unwrap().unwrap_err(), [2; 16]);
+    }
+
+    /// Whatever the bytes are, reading them ends, and never asks for more of them.
+    #[test]
+    fn damaged_objects() {
+        let (person, known) = person();
+        let good = full(&person, &known).to_image().unwrap();
+        for at in 0..good.len() {
+            let cut = Image { id: Vec::new(), bytes: good[..at].to_vec() };
+            assert!(matches!(cut.read(&person, 0, &known), Err(Error::Data(_))), "{at}");
+            for byte in [0, 1, 5, 245, 253, 254, 255, good[at] ^ 1] {
+                let mut bytes = good.clone();
+                bytes[at] = byte;
+                let image = Image { id: Vec::new(), bytes };
+                let result = image.read(&person, 0, &known);
+                assert!(!matches!(result, Err(Error::Incomplete)), "{at} {byte}");
+                assert!(!matches!(image.read_xml(), Err(Error::Incomplete)));
+            }
+        }
+    }
+}

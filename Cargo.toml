@@ -25,8 +25,12 @@ uuid = ["dep:uuid"]
 json = ["dep:serde_json"]
 # A pool of connections.
 deadpool = ["dep:deadpool"]
+# Results and parameters as columns of Apache Arrow.
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
 
 [dependencies]
+arrow-array = { version = "60", optional = true, default-features = false }
+arrow-schema = { version = "60", optional = true, default-features = false }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4.31", optional = true, default-features = false, features = ["std"] }
@@ -47,6 +51,8 @@ uuid = { version = "1", optional = true }
 webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
+arrow-array = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -544,3 +544,24 @@ async fn addresses_and_xml() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn notes_about_columns() {
+    let connection = connect().await;
+    if lacks(&connection, [23, 0]) || common::is_older() {
+        return;
+    }
+    let domain = format!("THIN_{}_D", std::process::id());
+    connection.execute(&format!("CREATE DOMAIN {domain} AS NUMBER"), ()).await.unwrap();
+    let columns = format!("(a NUMBER DOMAIN {domain} ANNOTATIONS (unit 'kWh', hidden), b DATE)");
+    with_table_like(connect().await, &columns, async |connection, table| {
+        let rows = connection.rows(&format!("SELECT a, b FROM {table}"), ()).await.unwrap();
+        let [a, b] = rows.columns() else { panic!("there are two") };
+        assert!(a.domain.as_ref().unwrap().ends_with(&domain), "{a:?}");
+        let notes = [("UNIT", "kWh"), ("HIDDEN", "")].map(|(n, v)| (n.to_owned(), v.to_owned()));
+        assert_eq!(a.annotations, notes);
+        assert!(b.domain.is_none() && b.annotations.is_empty());
+    })
+    .await;
+    connection.execute(&format!("DROP DOMAIN {domain}"), ()).await.unwrap();
+}

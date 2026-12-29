@@ -300,6 +300,11 @@ impl Row {
         &self.page.columns
     }
 
+    #[cfg(feature = "arrow")]
+    pub(crate) fn value(&self, column: usize) -> Result<ValueRef<'_>> {
+        self.page.value(self.index, column)
+    }
+
     /// Every value, for programs that don't know what the columns are.
     pub fn values(&self) -> impl ExactSizeIterator<Item = Result<ValueRef<'_>>> {
         (0..self.columns().len()).map(|column| self.page.value(self.index, column))

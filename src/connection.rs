@@ -1527,6 +1527,8 @@ pub(crate) fn place(param: usize, declared: &Declared) -> ColumnInfo {
         precision: 0,
         scale: 0,
         nullable: true,
+        domain: None,
+        annotations: Vec::new(),
         // A locator comes without a part of what it is for.
         size: if declared.ty.is_lob() { 0 } else { declared.size },
         national: false,

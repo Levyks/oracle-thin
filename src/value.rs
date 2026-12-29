@@ -390,6 +390,10 @@ pub struct ColumnInfo {
     /// The digits after the point, -127 if not limited.
     pub scale: i8,
     pub nullable: bool,
+    /// The domain that its values belong to, with its schema. Since Oracle 23, as the next one.
+    pub domain: Option<String>,
+    /// What somebody noted about it with `ANNOTATIONS`: names and values.
+    pub annotations: Vec<(String, String)>,
     /// In bytes. 0 for a column that is always NULL.
     pub size: u32,
     /// Its text is in the character set for `NCHAR`.

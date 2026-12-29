@@ -100,6 +100,26 @@ impl Number {
         Some(if parts.negative { -number } else { number })
     }
 
+    /// The number times 10^`scale`, if that is whole and fits.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn scaled(&self, scale: i8) -> Option<i128> {
+        let parts = self.parts();
+        let count = parts.pairs.len();
+        let mut number = 0_i128;
+        for i in 0..count {
+            number = number.checked_mul(100)?.checked_add(parts.pair(i).into())?;
+        }
+        let power = 2 * (parts.exponent + 1 - count as i32) + i32::from(scale);
+        let factor = 10_i128.checked_pow(power.unsigned_abs());
+        let number = match factor {
+            _ if number == 0 => 0,
+            Some(factor) if power >= 0 => number.checked_mul(factor)?,
+            Some(factor) if number % factor == 0 => number / factor,
+            _ => return None,
+        };
+        Some(if parts.negative { -number } else { number })
+    }
+
     /// The nearest number of this type.
     pub fn to_f64(&self) -> f64 {
         /// The powers of 10 that a `f64` has exactly.

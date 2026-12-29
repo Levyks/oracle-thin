@@ -841,17 +841,18 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
     let schema = input.sized_text()?;
     let type_name = input.sized_text()?;
     input.skip_numbers(2)?;
+    let mut domain = None;
     if caps.domains() {
-        input.sized_bytes()?;
-        input.sized_bytes()?;
+        let (schema, name) = (input.sized_text()?, input.sized_text()?);
+        domain = (!name.is_empty()).then(|| format!("{schema}.{name}"));
     }
+    let mut annotations = Vec::new();
     if caps.annotations() && input.number()? > 0 {
         input.skip(1)?;
         let count = input.size()?;
         input.skip(1)?;
         for _ in 0..count {
-            input.sized_bytes()?;
-            input.sized_bytes()?;
+            annotations.push((input.sized_text()?, input.sized_text()?));
             input.skip_numbers(1)?;
         }
         input.skip_numbers(1)?;
@@ -882,6 +883,8 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
         precision,
         scale,
         nullable,
+        domain,
+        annotations,
         size,
         national,
         whole: false,

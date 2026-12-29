@@ -29,7 +29,10 @@
 //! - `uuid`: `Uuid` as a value, for `RAW(16)`.
 //! - `json`: `serde_json::Value` as a value.
 //! - `deadpool`: a pool of connections.
+//! - `arrow`: results and parameters as columns of Apache Arrow.
 
+#[cfg(feature = "arrow")]
+mod arrow;
 mod buffer;
 mod capabilities;
 mod config;
@@ -61,6 +64,8 @@ mod value;
 mod vector;
 mod wire;
 
+#[cfg(feature = "arrow")]
+pub use arrow::ArrowBatches;
 pub use config::{Config, ServiceMethod};
 pub use connection::{Connection, Cursor, Pipeline, PipelineError, QueryResult};
 pub use convert::{FromRow, FromValue};
