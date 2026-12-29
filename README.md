@@ -3,120 +3,62 @@
 An async driver for Oracle databases, written in Rust. It runs on tokio and needs none of Oracle's client libraries.
 
 ```rust,no_run
-use oracle_thin::Connection;
+use oracle_thin::{Connection, Result};
 
-# async fn run() -> oracle_thin::Result<()> {
-let connection = Connection::connect("oracle://user:password@localhost/FREEPDB1").await?;
+#[tokio::main]
+async fn main() -> Result<()> {
+    let connection = Connection::connect("oracle://user:password@localhost/FREEPDB1").await?;
 
-let insert = "INSERT INTO meters (id, name) VALUES (:1, :2)";
-connection.execute(insert, (7, "north")).await?;
-connection.commit().await?;
+    let meters = [(1, "Main hall"), (2, "Kitchen")];
+    connection.execute_batch("INSERT INTO meters (id, name) VALUES (:1, :2)", meters).await?;
+    connection.commit().await?;
 
-for row in connection.query("SELECT id, name FROM meters WHERE id > :1", (5,)).await? {
-    println!("{}: {}", row.get::<i64>("id")?, row.get::<Option<String>>("name")?.unwrap_or_default());
+    for row in connection.query("SELECT id, name FROM meters WHERE id < :1", (100,)).await? {
+        println!("{}: {}", row.get::<i64>("id")?, row.get::<String>("name")?);
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 **It is experimental.** It is tested on Oracle 21 and 23, and on both of them in the older protocol that version 19 speaks. Nobody has tried it on a real server of version 19 yet. The protocol it needs exists since 12.1.
 
+**[Guides, and how it compares](https://levyks.github.io/oracle-thin/)** · [API](https://docs.rs/oracle-thin)
+
 ## What it does
 
-- **Queries**: all rows at once with `query`, or one after the other with `rows`, whatever their number.
-- **Batches**: `execute_batch` sends many rows in one trip.
-- **Statements that return something**: `RETURNING … INTO`, and `OUT` parameters of PL/SQL blocks.
-- **Exact numbers**: a `NUMBER` keeps all of its digits. Reading one as a type that can't hold it is an error, and never another number.
-- **Large values**: `CLOB`, `BLOB`, `LONG` and `JSON` of any size.
-- **Encryption**: TLS, which Oracle calls TCPS, with the server's certificate always checked.
-- **Errors**: the number after `ORA-`, the place in the SQL, and which row of a batch failed. The connection stays usable after one.
-- **Cancelling**: drop the future of a call to stop waiting. `recover` stops the server too and makes the connection usable again, and `abort` closes it.
+- **Every row and every digit.** `query` returns the whole result, and a `NUMBER` that doesn't fit the type you ask for is an error, never another number. [Correctness](docs/correctness.md) says how that is checked.
+- **Parameters** as a tuple or by name, and rows as tuples or [your own types](docs/queries.md#your-own-types).
+- **[Lists](docs/writing.md#lists)** of any length in one trip to the server, with the commit in the same one if you like.
+- **[PL/SQL](docs/plsql.md)**: `OUT` and `IN OUT` parameters, `REF CURSOR`, `RETURNING … INTO`.
+- **[Large values](docs/values.md#clob-and-blob)**: `CLOB`, `BLOB`, `LONG` and `JSON`.
+- **[Connections](docs/connections.md)**: a pool, TLS, and calls that can be cancelled without losing the connection.
 
-Statements that ran before are kept open on the server, so that it doesn't parse them again.
-
-## What it doesn't do
-
-- Wallets, Kerberos, and Oracle's own network encryption. If a server insists on the last one, use TLS.
-- Object types, `VECTOR`, `REF CURSOR` and scrollable cursors.
-- Pools. One of the general ones works, such as `deadpool`. Before reusing a connection, look at `is_closed` and `in_transaction`.
-- Clusters are only supported as far as their listener sends a connection to another server.
-
-## Values
-
-| In Rust | To send | To read |
-| --- | --- | --- |
-| `i32`, `i64`, `u32`, `u64` | `NUMBER` | `NUMBER`, if it is whole and fits. Also `i8`, `i16`, `i128`, `u8`, `u16` |
-| `f64` | `BINARY_DOUBLE` | that, `BINARY_FLOAT`, or the nearest to a `NUMBER` |
-| `Number` | `NUMBER` | `NUMBER` |
-| `bool` | `BOOLEAN`, since Oracle 23 | `BOOLEAN`, or a `NUMBER` that is 0 or 1 |
-| `String`, `&str` | `VARCHAR2` | all kinds of text, and `JSON` |
-| `Vec<u8>`, `&[u8]` | `RAW` | `RAW`, `BLOB` |
-| `DateTime` | `Value::Date` or `Value::Timestamp` | `DATE` and every `TIMESTAMP` |
-| `Interval` | `INTERVAL DAY TO SECOND` | the same |
-| `Lob` | `CLOB`, `BLOB` | a locator |
-| `Option<T>` | NULL for `None` | NULL as `None` |
-
-`CLOB` and `BLOB` columns arrive as a `Lob`, which `read_lob` reads. With `Config::inline_lobs(true)` they are a `String` or `Vec<u8>`. For Oracle, an empty text is NULL.
-
-These features add more types:
-
-| Feature | Types |
+| Feature | Adds |
 | --- | --- |
-| `chrono` | `DateTime<Utc>` and `DateTime<FixedOffset>` for `TIMESTAMP WITH TIME ZONE`, `NaiveDateTime` for `TIMESTAMP`, `NaiveDate` for `DATE`, `TimeDelta` for `INTERVAL DAY TO SECOND` |
-| `decimal` | `rust_decimal::Decimal` for `NUMBER` |
-| `tls` (on by default) | `TlsConfig`, for encrypted connections |
+| `tls` (on by default) | encrypted connections, by rustls |
+| `deadpool` | a pool |
+| `chrono`, `decimal`, `uuid`, `json` | the types of `chrono`, `rust_decimal`, `uuid` and `serde_json` as values |
 
-## More examples
+It doesn't do wallets, object types, `VECTOR` and scrollable cursors. [Known limits](docs/limits.md) has the whole list.
 
-What a statement returned:
+## Speed
 
-```rust,no_run
-# use oracle_thin::{Connection, OracleType, Value};
-# async fn run(connection: Connection) -> oracle_thin::Result<()> {
-let sql = "INSERT INTO meters (name) VALUES (:1) RETURNING id INTO :2";
-let result = connection.execute(sql, ("south", Value::out(OracleType::Number))).await?;
-let id: i64 = result.output(0)?;
-# Ok(())
-# }
-```
+Next to `oracle-rs` 0.1.7, on Oracle 23 in a container on the same machine:
 
-Many rows at once:
+SPEED
 
-```rust,no_run
-# use oracle_thin::Connection;
-# async fn run(connection: Connection) -> oracle_thin::Result<()> {
-let rows = (0..1000).map(|id| (id, format!("meter {id}")));
-connection.execute_batch("INSERT INTO meters (id, name) VALUES (:1, :2)", rows).await?;
-connection.commit().await?;
-# Ok(())
-# }
-```
+[How it was measured](https://levyks.github.io/oracle-thin/performance/). `cargo run --release` in `bench` repeats it.
 
-An encrypted connection, and settings for the session:
+## Working on it
 
-```rust,no_run
-# #[cfg(feature = "tls")]
-# async fn run() -> oracle_thin::Result<()> {
-use oracle_thin::{Config, Connection, TlsConfig};
-
-let config = Config::new("db.example.com", 2484, "ORDERS", "user", "password")
-    .tls(TlsConfig::from_pem_file("ca.pem")?)
-    .session("TIME_ZONE", "+00:00");
-let connection = Connection::connect_with(config).await?;
-# Ok(())
-# }
-```
-
-## Tests
-
-They need a server, and a user who may create tables and users in it. They clean up after themselves:
+The tests need a server, and a user who may create tables and users in it. They clean up after themselves:
 
 ```sh
 docker run -d -e ORACLE_PASSWORD=secret -p 1521:1521 gvenzl/oracle-free:23-slim-faststart
 ORACLE_THIN_URL=oracle://system:secret@127.0.0.1:1521/FREEPDB1 cargo test --all-features
 ```
 
-With `ORACLE_THIN_FIELD_VERSION=12` as well, they speak as a driver for version 19 does.
+With `ORACLE_THIN_FIELD_VERSION=12` as well, they speak as a driver for version 19 does. They also compile the examples in this file and in `docs`, and run those of the website, which is in `site`.
 
 ## Where it comes from
 

@@ -1,0 +1,37 @@
+---
+import Base from '../layouts/Base.astro';
+import Compared from '../components/Compared.astro';
+import Footer from '../components/Footer.astro';
+import { url } from '../lib/url';
+const file = (path: string) => `https://github.com/Levyks/oracle-thin/blob/main/${path}`;
+---
+<Base title="Speed" section="performance" description="How fast oracle-thin is, next to oracle-rs, and why.">
+  <main id="main" class="wrap">
+    <h1>Speed</h1>
+    <p class="lead">The same work with both of the Rust drivers that need no client of Oracle's. Shorter is better.</p>
+    <div class="numbers"><Compared allocations /></div>
+    <p class="under">Median time of a call, with the server's part in it. Allocations are how often the driver and the calling program asked for memory in it.</p>
+
+    <h2>Where the time goes</h2>
+    <p>Most of a small call is waiting for the server, so what counts is how often you wait. A query and its first 128 rows are one trip. Each further trip of a large result brings more rows than the one before, up to about a megabyte.</p>
+    <p><a href={url('guides/writing/#save-in-the-same-trip')}><code>execute_and_commit</code></a> saves the trip that a commit needs, and a <a href={url('guides/writing/#lists')}>list</a> is one trip, whatever its length. <a href={url('guides/connections/#settings')}><code>inline_lobs</code></a> brings each CLOB with its row, where every other one needs a trip of its own.</p>
+    <p>For large results the driver matters too. Values are read straight from what arrived, without copies in between, and a number becomes an <code>i64</code> or <code>f64</code> without being written as text first. What is left to allocate is the row, and each text you get.</p>
+
+    <h2>How it was measured</h2>
+    <p>In December 2026, on a Windows 11 laptop that was busy with other work, with Oracle 23 in a container on the same machine. Both drivers took turns, on one connection each, as release builds. Over a real network each trip takes longer, so fewer trips matter more.</p>
+    <p>Both have to read the same values, or it counts as a failure. <code>oracle-rs</code> got a new connection before it reached its limit of 299 statements, and its <code>commit</code> is a call of its own, because it has nothing else.</p>
+    <p>Repeat it with <code>cargo run --release</code> in <a href={file('bench/src/main.rs')}><code>bench</code></a>.</p>
+  </main>
+  <Footer />
+</Base>
+<style>
+  main { padding-top: 56px; }
+  h1 { font-size: clamp(2.1rem, 4.4vw, 3rem); letter-spacing: -0.03em; }
+  .lead { margin-top: 12px; font-size: 1.12rem; color: var(--muted); }
+  .numbers { margin-top: 44px; }
+  .under { margin-top: 16px; max-width: 78ch; font-size: 0.95rem; color: var(--muted); }
+  h2 { margin-top: 72px; font-size: 1.4rem; }
+  h2 ~ p { margin-top: 12px; max-width: 68ch; color: var(--muted); }
+  h2 ~ p a { color: var(--text); }
+  code { font-size: 0.9em; color: var(--text); }
+</style>

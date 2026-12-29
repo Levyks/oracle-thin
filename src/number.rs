@@ -47,8 +47,10 @@ impl Number {
             // Infinity, which only very old programs could store, and nothing at all.
             _ => return Err(bad()),
         };
-        let range = if bytes[0] < Self::ZERO { 2..=101 } else { 1..=100 };
-        if digits.iter().all(|b| range.contains(b)) { Ok(Self::build(bytes)) } else { Err(bad()) }
+        let least = if bytes[0] < Self::ZERO { 2 } else { 1 };
+        // Without stopping early, the compiler can look at many at once.
+        let fine = digits.iter().fold(true, |fine, b| fine & (b.wrapping_sub(least) < 100));
+        if fine { Ok(Self::build(bytes)) } else { Err(bad()) }
     }
 
     fn build(all: &[u8]) -> Self {
@@ -107,6 +109,9 @@ impl Number {
         ];
         let parts = self.parts();
         let count = parts.pairs.len();
+        if count == 0 {
+            return 0.0;
+        }
         // With up to 15 digits and such a power, both are exact, so only one step rounds.
         let power = 2 * (parts.exponent + 1 - count as i32);
         if let Some(scale) = POWERS.get(power.unsigned_abs() as usize)
@@ -119,7 +124,17 @@ impl Number {
                 return if parts.negative { -number } else { number };
             }
         }
-        self.to_string().parse().expect("it is written like a number")
+        // The digits as they are, and how many zeros follow them.
+        let mut text = Text::default();
+        if parts.negative {
+            text.push(b"-");
+        }
+        (0..count).for_each(|i| text.push(&two_digits(parts.pair(i))));
+        text.push(if power < 0 { b"e-" } else { b"e" });
+        let power = power.unsigned_abs() as u8;
+        text.push(&[b'0' + power / 100]);
+        text.push(&two_digits(power % 100));
+        text.as_str().parse().expect("it is written like a number")
     }
 
     fn whole(negative: bool, size: u64) -> Self {
@@ -238,34 +253,69 @@ impl FromStr for Number {
     }
 }
 
+fn two_digits(pair: u8) -> [u8; 2] {
+    [b'0' + pair / 10, b'0' + pair % 10]
+}
+
+/// A number while it is written. This is much quicker than writing each part with `write!`.
+struct Text {
+    /// Room for 40 digits, 130 places before them, a sign and a point.
+    bytes: [u8; 192],
+    length: usize,
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Text { bytes: [b'0'; 192], length: 0 }
+    }
+}
+
+impl Text {
+    fn push(&mut self, more: &[u8]) {
+        self.bytes[self.length..self.length + more.len()].copy_from_slice(more);
+        self.length += more.len();
+    }
+
+    /// Whatever isn't written yet is a zero.
+    fn zeros(&mut self, count: usize) {
+        self.length += count;
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.length]).expect("it has only digits")
+    }
+}
+
 /// Without an exponent, however large or small it is.
 impl fmt::Display for Number {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use fmt::Write as _;
-
         let parts = self.parts();
-        if parts.pairs.is_empty() {
-            return f.write_str("0");
+        let count = parts.pairs.len();
+        let mut text = Text::default();
+        if parts.negative {
+            text.push(b"-");
         }
-        let mut text = String::with_capacity(48);
-        text.push_str(if parts.negative { "-" } else { "" });
-        let places = parts.exponent + 1;
-        for i in 0..places.max(0) as usize {
-            let pair = if i < parts.pairs.len() { parts.pair(i) } else { 0 };
-            if i == 0 { write!(text, "{pair}")? } else { write!(text, "{pair:02}")? }
+        // How many of the pairs are before the point.
+        let places = usize::try_from(parts.exponent + 1).unwrap_or(0);
+        if count == 0 || places == 0 {
+            text.push(b"0");
         }
-        if places <= 0 {
-            text.push('0');
+        for i in 0..places.min(count) {
+            let digits = two_digits(parts.pair(i));
+            text.push(if i == 0 && digits[0] == b'0' { &digits[1..] } else { &digits });
         }
-        if parts.pairs.len() as i32 > places {
-            text.push('.');
-            (places..0).for_each(|_| text.push_str("00"));
-            for i in places.max(0) as usize..parts.pairs.len() {
-                write!(text, "{:02}", parts.pair(i))?;
+        text.zeros(2 * places.saturating_sub(count));
+        if count > places {
+            text.push(b".");
+            // Zeros between the point and the first digit.
+            text.zeros(2 * usize::try_from(-parts.exponent - 1).unwrap_or(0));
+            for i in places..count {
+                let digits = two_digits(parts.pair(i));
+                // Only the last pair can end with a zero.
+                text.push(if i + 1 == count && digits[1] == b'0' { &digits[..1] } else { &digits });
             }
-            text.truncate(text.trim_end_matches('0').len());
         }
-        f.write_str(&text)
+        f.write_str(text.as_str())
     }
 }
 
@@ -350,9 +400,40 @@ mod tests {
             let number = Number::from(whole);
             assert_eq!(number, whole.to_string().parse().unwrap(), "{whole}");
             assert_eq!(number.to_i64(), Some(whole));
-            let text = format!("{}e{}", whole, (random() % 60) as i32 - 30);
+            // Rust reads the same text by itself.
+            let text =
+                format!("{}{}e{}", whole, random() % 1_000_000, (random() % 200) as i32 - 100);
             let number: Number = text.parse().unwrap();
-            assert_eq!(number.to_f64(), number.to_string().parse::<f64>().unwrap(), "{text}");
+            let expected: f64 = text.parse().unwrap();
+            assert_eq!(number.to_f64(), expected, "{text}");
+            assert_eq!(number.to_string().parse::<f64>().unwrap(), expected, "{text}");
+            assert_eq!(number.to_string().parse::<Number>().unwrap(), number, "{text}");
+        }
+        for zero in ["0", "-0", "0e5"] {
+            let zero: Number = zero.parse().unwrap();
+            assert_eq!((zero.to_f64(), zero.to_i64(), &*zero.to_string()), (0.0, Some(0), "0"));
+        }
+        // Each number of digits before and after the point, compared with the text it came from.
+        for whole in 0..=16 {
+            for places in 0..=14 {
+                for sign in ["", "-"] {
+                    let digits = |count, start| -> String {
+                        (0..count).map(|i| char::from(b'1' + ((i + start) % 9) as u8)).collect()
+                    };
+                    let whole = if whole == 0 { "0".to_owned() } else { digits(whole, 3) };
+                    let zeros = "0".repeat(places / 2);
+                    let point = if places > 0 {
+                        format!(".{zeros}{}", digits(places, 5))
+                    } else {
+                        String::new()
+                    };
+                    if whole == "0" && places == 0 {
+                        continue;
+                    }
+                    let text = format!("{sign}{whole}{point}");
+                    assert_eq!(text.parse::<Number>().unwrap().to_string(), text);
+                }
+            }
         }
         for number in [0, u64::MAX, 100, 1_000_000_000_000_000_000] {
             assert_eq!(Number::from(number), number.to_string().parse().unwrap());

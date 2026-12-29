@@ -1,0 +1,124 @@
+---
+import Base from '../layouts/Base.astro';
+import Compared from '../components/Compared.astro';
+import Explorer from '../components/Explorer.astro';
+import Footer from '../components/Footer.astro';
+import Install from '../components/Install.astro';
+import Source from '../components/Source.astro';
+import { url } from '../lib/url';
+import connections from '../../../docs/connections.md?raw';
+
+/** A block of a guide, without the lines that only its test needs. */
+const block = (text: string, nth: number) => [...text.replaceAll('\r\n', '\n').matchAll(/```rust[^\n]*\n([^]*?)```/g)][nth][1].replace(/^#( .*)?\n/gm, '').trim();
+const promises: [string, string, string, boolean][] = [
+  ['1234567890123456789.25', 'Number', '1234567890123456789.25', true],
+  ['1234567890123456789.25', 'i64', 'an error, as it isn’t whole', false],
+  ['300', 'u8', 'an error, as it doesn’t fit', false],
+  ['NULL', 'String', 'an error, unless you ask for an Option', false],
+  ['2026-01-02 15:30', 'NaiveDate', 'an error, as it has a time', false],
+];
+const servers = [
+  ['Oracle 23', 'All tests, in its own protocol and in that of version 19'],
+  ['Oracle 21', 'The same'],
+  ['Oracle 19', 'Its protocol is tested. Nobody has tried a real server yet'],
+  ['Oracle 12.1 and 18', 'Should work, but nothing is tested'],
+];
+---
+<Base title="oracle-thin">
+  <main id="main" class="wrap">
+    <header>
+      <h1>Oracle from Rust,<br />with nothing to install</h1>
+      <div>
+        <p>oracle-thin is an async driver that speaks Oracle’s protocol itself. It needs none of Oracle’s client libraries, returns every row and every digit, and runs on tokio.</p>
+        <div class="go">
+          <a class="button primary" href={url('guides/getting-started/')}>Get started</a>
+          <Install />
+        </div>
+      </div>
+    </header>
+
+    <Explorer />
+    <p class="real">A test runs these programs and records what they print. The driver is young and <a href={url('guides/limits/')}>experimental</a>, so test it with your own data first.</p>
+
+    <section>
+      <div class="intro">
+        <h2>The value, or an error</h2>
+        <p>A driver that is wrong is worse than one that fails. What you read is what the database has, or you are told why it can’t be.</p>
+        <p>The tests cut the server’s answers at every byte, and damage them in thousands of ways.</p>
+        <p><a href={url('guides/correctness/')}>What it promises, and how that is checked</a></p>
+      </div>
+        <table class="facts values">
+          <thead><tr><th>In the database</th><th>Read as</th><th>You get</th></tr></thead>
+          <tbody>{promises.map(([has, ty, get, fine]) => <tr><th scope="row"><code>{has}</code></th><td><code>{ty}</code></td><td class:list={{ bad: !fine }}>{fine ? <code>{get}</code> : get}</td></tr>)}</tbody>
+        </table>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Fewer trips, less work</h2>
+        <p>A page of 100 rows is one trip to the server. So is a list of 50,000, with its commit.</p>
+        <p>The table compares it with <code>oracle-rs</code>, which it started from.</p>
+        <p><a href={url('performance/')}>All measurements</a></p>
+      </div>
+      <Compared names={['One row by key', '100 rows of numbers', '50 rows with a CLOB of 2 KB', 'Insert and commit one row', '100,000 rows']} />
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Ready for a service</h2>
+        <p>The pool undoes what wasn’t committed before a connection is used again, and stops calls that somebody cancelled.</p>
+        <p>With TLS, the server’s certificate is always checked.</p>
+        <p><a href={url('guides/connections/')}>Connections</a></p>
+      </div>
+      <div class="box"><Source code={block(connections, 1)} name="With the feature deadpool" /></div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>What it is tested on</h2>
+        <p>If you use another version, please tell us how it went.</p>
+        <p><a href={url('guides/limits/')}>Known limits</a></p>
+      </div>
+      <table class="facts">
+        <tbody>{servers.map(([name, state]) => <tr><th scope="row">{name}</th><td>{state}</td></tr>)}</tbody>
+      </table>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Prefer typed queries?</h2>
+      </div>
+      <p class="more"><a href="https://levyks.github.io/queria/">Queria</a> is built on this driver. You write filters and joins as Rust closures, and the compiler checks them against your tables.</p>
+    </section>
+  </main>
+  <Footer />
+</Base>
+<style>
+  header { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 32px 64px; align-items: end; padding: 76px 0 52px; }
+  h1 { font-size: clamp(2.5rem, 5.4vw, 4.1rem); line-height: 1.03; letter-spacing: -0.035em; font-weight: 620; }
+  header p { font-size: 1.14rem; line-height: 1.55; color: var(--muted); max-width: 48ch; }
+  .go { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .real { margin-top: 16px; font-size: 0.95rem; color: var(--muted); }
+  section { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 28px 56px; margin-top: 112px; }
+  h2 { font-size: 1.62rem; letter-spacing: -0.022em; }
+  .intro p { margin-top: 12px; color: var(--muted); }
+  .intro a { color: var(--text); font-weight: 500; }
+  .intro code { font-size: 0.88em; color: var(--text); }
+  .box { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; align-self: start; }
+  .facts { width: 100%; border-collapse: collapse; align-self: start; }
+  .facts th, .facts td { padding: 12px 20px 12px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: baseline; font-weight: 400; }
+  .facts thead th { padding-top: 0; font-size: 0.88rem; color: var(--muted); }
+  .facts td { color: var(--muted); }
+  .facts code { font-size: 0.86em; color: var(--text); }
+  .facts .bad { color: var(--accent); }
+  .facts code { overflow-wrap: anywhere; }
+  @media (max-width: 620px) { .values th, .values td { padding-right: 12px; font-size: 0.92rem; } .values th { width: 36%; } }
+  @media (max-width: 940px) {
+    header, section { grid-template-columns: minmax(0, 1fr); }
+    header { padding: 44px 0 36px; }
+    section { margin-top: 80px; }
+    .intro { max-width: 60ch; }
+  }
+  .more { max-width: 60ch; color: var(--muted); }
+  .more a { color: var(--text); font-weight: 500; }
+</style>

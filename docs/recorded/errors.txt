@@ -1,0 +1,2 @@
+byte Some(7): ORA-00904: "NMAE": invalid identifier
+2 rows worked, then ORA-00001

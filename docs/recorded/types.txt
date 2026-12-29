@@ -1,0 +1,2 @@
+Garage: Some(0.1)
+Garden: None

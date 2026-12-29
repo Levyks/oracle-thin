@@ -1,6 +1,8 @@
 //! Compares this driver with `oracle-rs`, on a server in ORACLE_THIN_URL:
 //!
-//! `cargo run --release -- [part of a name]`
+//! `cargo run --release -- [part of a name] [alone]`
+//!
+//! With `alone`, only this driver runs, and ten times as often, which is for a profiler.
 //!
 //! Both do the same work in turns, and what they read is compared. The time that passes has the
 //! server's part in it, the CPU time and the allocations haven't. `oracle-rs` 0.1.7 never closes a
@@ -226,6 +228,7 @@ enum Work {
 async fn main() -> Result<(), Failure> {
     let url = std::env::var("ORACLE_THIN_URL")?;
     let filter = std::env::args().nth(1).unwrap_or_default();
+    let alone = std::env::args().nth(2).is_some_and(|arg| arg == "alone");
     let ours = thin::open(&url).await?;
     prepare(&ours).await?;
     ours.execute("TRUNCATE TABLE thin_bench_target", ()).await?;
@@ -253,6 +256,7 @@ async fn main() -> Result<(), Failure> {
         for round in 0..6 {
             // The first one is for warming up.
             let times = if round == 0 { 1 } else { times };
+            let times = if alone { times * 10 } else { times };
             match &work {
                 Work::Connect => {
                     let work =
@@ -266,7 +270,7 @@ async fn main() -> Result<(), Failure> {
                     a.run(times, async || thin::insert(&ours, *batch).await).await;
                 }
             }
-            if b.failure.is_none() {
+            if !alone && b.failure.is_none() {
                 let theirs = &other::open(&url).await?;
                 match &work {
                     Work::Connect => {
@@ -290,6 +294,9 @@ async fn main() -> Result<(), Failure> {
             }
         }
         a.print("oracle-thin");
+        if alone {
+            continue;
+        }
         if b.failure.is_none() && !same(a.found, b.found) {
             b.failure = Some(format!("found {:?} without an error", b.found.unwrap_or_default()));
         }

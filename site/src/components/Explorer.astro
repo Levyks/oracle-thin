@@ -1,0 +1,66 @@
+---
+// Real programs, and what they printed on a server.
+import { Code } from 'astro:components';
+import { codeLight, codeDark } from '../lib/code-theme.mjs';
+import { samples } from '../lib/samples';
+import { ticks } from '../lib/ticks';
+const themes = { light: codeLight as any, dark: codeDark as any };
+---
+<div class="explorer">
+  <div class="tabs" role="tablist" aria-label="Examples">
+    {samples.map((s, i) => <button type="button" role="tab" id={`tab-${s.id}`} data-sample={s.id} aria-selected={i === 0} tabindex={i === 0 ? 0 : -1} aria-controls={`shown-${s.id}`}>{s.title}</button>)}
+  </div>
+  {samples.map((s, i) => (
+    <div class="body" id={`shown-${s.id}`} role="tabpanel" aria-labelledby={`tab-${s.id}`} hidden={i > 0}>
+      <div class="rust"><Code code={s.code} lang="rust" themes={themes} defaultColor={false} /></div>
+      <div class="side">
+        <div class="head">Printed on Oracle 23</div>
+        <pre class="printed" tabindex="0"><code>{s.printed}</code></pre>
+        <p set:html={ticks(s.note)} />
+      </div>
+    </div>
+  ))}
+</div>
+
+<style>
+  .explorer { border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); overflow: hidden; }
+  .tabs { display: flex; gap: 2px; padding: 8px; border-bottom: 1px solid var(--line); background: var(--sunken); overflow-x: auto; scrollbar-width: none; }
+  .tabs button { padding: 6px 13px; border: 0; border-radius: 7px; background: none; font-size: 0.92rem; color: var(--muted); white-space: nowrap; }
+  .tabs button:hover { color: var(--text); }
+  .tabs button[aria-selected='true'] { background: var(--surface); color: var(--text); font-weight: 550; box-shadow: 0 0 0 1px var(--line); }
+  .body { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); min-height: 370px; }
+  .rust { min-width: 0; border-right: 1px solid var(--line); }
+  .rust :global(pre) { height: 100%; padding: 20px 22px; font-size: 0.815rem; line-height: 1.68; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  .side { display: flex; flex-direction: column; min-width: 0; background: var(--sunken); }
+  .head { padding: 18px 22px 0; font-size: 0.86rem; color: var(--muted); }
+  .printed { flex: 1; padding: 12px 22px; font-size: 0.8rem; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .side p { padding: 16px 22px 20px; border-top: 1px solid var(--line); font-size: 0.92rem; color: var(--muted); }
+  .side p :global(code) { color: var(--text); font-size: 0.9em; }
+  @media (max-width: 900px) {
+    .body { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+    .rust { border-right: 0; border-bottom: 1px solid var(--line); }
+  }
+</style>
+
+<script>
+  for (const box of document.querySelectorAll('.explorer')) {
+    const tabs = [...box.querySelectorAll<HTMLButtonElement>('[data-sample]')];
+    const choose = (now: HTMLButtonElement) => {
+      for (const tab of tabs) {
+        tab.setAttribute('aria-selected', String(tab === now));
+        tab.tabIndex = tab === now ? 0 : -1;
+        document.getElementById(tab.getAttribute('aria-controls')!)!.hidden = tab !== now;
+      }
+    };
+    tabs.forEach((tab, i) => {
+      tab.addEventListener('click', () => choose(tab));
+      tab.addEventListener('keydown', (e) => {
+        const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+        if (!step) return;
+        const next = tabs[(i + step + tabs.length) % tabs.length];
+        choose(next);
+        next.focus();
+      });
+    });
+  }
+</script>

@@ -76,7 +76,23 @@ pub use statement::StatementKind;
 pub use tls::TlsConfig;
 pub use value::{ColumnIndex, ColumnInfo, OracleType, Row, Value};
 
-/// Its examples are compiled with the tests.
+/// The examples in the guides are compiled with the tests.
 #[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct Readme;
+mod guides {
+    macro_rules! guides {
+        ($($file:literal $name:ident)*) => { $(
+            #[doc = include_str!(concat!("../", $file))]
+            struct $name;
+        )* };
+    }
+    guides! {
+        "README.md" Readme
+        "docs/getting-started.md" GettingStarted
+        "docs/queries.md" Queries
+        "docs/writing.md" Writing
+        "docs/values.md" Values
+        "docs/plsql.md" PlSql
+        "docs/connections.md" Connections
+        "docs/errors.md" Errors
+    }
+}

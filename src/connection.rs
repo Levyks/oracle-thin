@@ -38,8 +38,8 @@ pub struct QueryResult {
     pub compilation_errors: bool,
     /// The rest of the rows.
     rest: Option<Rest>,
-    /// How many bytes the answer had.
-    pub(crate) size: usize,
+    /// See [`next_fetch`](Self::next_fetch).
+    next_fetch: u32,
 }
 
 /// Where the rows of a query go on.
@@ -50,6 +50,16 @@ struct Rest {
     given: u64,
     /// The last of them. The server leaves out what is the same in the next one.
     last: Option<Row>,
+}
+
+/// How many rows to ask for after so many, that had this size. More each time, so that a long
+/// result needs few trips, and somebody who stops early didn't ask for much in vain.
+fn next_fetch(rows: usize, size: usize) -> u32 {
+    /// How much may arrive at once. This is more than what a network has on its way.
+    const MOST: usize = 0x10_0000;
+    const MOST_ROWS: usize = 20_000;
+    let fit = MOST / (size / rows.max(1)).max(1);
+    (rows * 8).min(fit).clamp(100, MOST_ROWS) as u32
 }
 
 /// The rows of a query that a block opened, a `REF CURSOR`. They can be read once, with
@@ -80,6 +90,12 @@ struct Run {
 }
 
 impl QueryResult {
+    /// How many rows are worth asking for with [`Connection::fetch_more`]. It depends on how many
+    /// came with this result, and how large they were.
+    pub fn next_fetch(&self) -> u32 {
+        self.next_fetch
+    }
+
     /// Reads what a statement put into a place: the first [`Value::Out`] or [`Value::InOut`] of
     /// its parameters is 0. It is an error if `RETURNING` found no row, or several.
     pub fn output<T: FromValue>(&self, index: usize) -> Result<T> {
@@ -120,13 +136,13 @@ impl QueryResult {
         });
         QueryResult {
             has_more_rows: rest.is_some(),
+            next_fetch: next_fetch(reply.rows.len(), reply.size),
             rest,
             columns: reply.columns,
             rows: reply.rows,
             rows_affected: reply.end.rows,
             outputs: reply.outputs,
             compilation_errors: reply.end.compilation_errors,
-            size: reply.size,
         }
     }
 }
@@ -141,7 +157,7 @@ impl QueryResult {
             has_more_rows: true,
             outputs: Vec::new(),
             compilation_errors: false,
-            size: 0,
+            next_fetch: next_fetch(0, 0),
             rest: Some(Rest { run, given: 0, last: None }),
         }
     }
@@ -380,6 +396,9 @@ impl Connection {
 
     /// Runs a statement and commits, in one trip to the server instead of two. If it fails,
     /// nothing is committed, and what the transaction did before stays open. Not for queries.
+    ///
+    /// A server that waits for a lock doesn't notice that a call was cancelled. So if the future of
+    /// this one is dropped, the change may still be made and committed later.
     pub async fn execute_and_commit<'a>(
         &self,
         sql: &str,
@@ -1119,5 +1138,20 @@ pub(crate) fn place(param: usize, declared: Declared) -> ColumnInfo {
         // A locator comes without a part of what it is for.
         size: if declared.ty.is_lob() { 0 } else { declared.size },
         national: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asks_for_more_each_time() {
+        assert_eq!(next_fetch(128, 128 * 50), 1024);
+        assert_eq!(next_fetch(1024, 1024 * 50), 8192);
+        assert_eq!(next_fetch(8192, 8192 * 50), 20_000);
+        assert_eq!(next_fetch(1024, 1024 * 1000), 1048);
+        assert_eq!(next_fetch(100, 100 << 20), 100);
+        assert_eq!(next_fetch(0, 0), 100);
     }
 }
