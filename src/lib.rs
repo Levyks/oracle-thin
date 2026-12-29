@@ -3,20 +3,20 @@
 //! Start with [`Connection`]:
 //!
 //! ```no_run
-//! use oracle_thin::{Connection, params};
+//! use oracle_thin::Connection;
 //!
 //! # async fn run() -> oracle_thin::Result<()> {
-//! let connection = Connection::connect("localhost:1521/FREEPDB1", "user", "password").await?;
+//! let connection = Connection::connect("oracle://user:password@localhost/FREEPDB1").await?;
 //! let sql = "SELECT id, name FROM meters WHERE id > :1";
-//! for row in connection.query(sql, params![5]).await? {
+//! for row in connection.query(sql, (5,)).await? {
 //!     println!("{}: {}", row.get::<i64>("id")?, row.get::<String>("name")?);
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! [`Config`] has the settings of a connection, [`params!`] makes parameters, and [`Row::get`]
-//! reads what came back as any type that is [`FromValue`].
+//! [`Config`] has the settings of a connection, [`Params`] tells how to give parameters, and
+//! [`Row::get`] reads what came back as any type that is [`FromValue`].
 //!
 //! It is tested with Oracle 21 and 23. The protocol it speaks exists since 12.1.
 //!
@@ -25,6 +25,9 @@
 //! - `tls`, on by default: encrypted connections.
 //! - `chrono`: its dates and times as values.
 //! - `decimal`: `rust_decimal::Decimal` as a value.
+//! - `uuid`: `Uuid` as a value, for `RAW(16)`.
+//! - `json`: `serde_json::Value` as a value.
+//! - `deadpool`: a pool of connections.
 
 mod buffer;
 mod capabilities;
@@ -38,6 +41,9 @@ mod handshake;
 mod lob;
 mod number;
 mod oson;
+mod params;
+#[cfg(feature = "deadpool")]
+mod pool;
 #[cfg(test)]
 mod recorded;
 mod reply;
@@ -51,12 +57,17 @@ mod value;
 mod wire;
 
 pub use config::{Config, ServiceMethod};
-pub use connection::{Connection, QueryResult};
-pub use convert::FromValue;
+pub use connection::{Connection, Cursor, QueryResult};
+pub use convert::{FromRow, FromValue};
 pub use date::{DateTime, Interval, Zone};
 pub use error::{Error, OracleError, Result};
 pub use lob::Lob;
 pub use number::Number;
+#[doc(hidden)]
+pub use params::Given;
+pub use params::{Named, Params};
+#[cfg(feature = "deadpool")]
+pub use pool::{Manager, Pool, PooledConnection};
 pub use rows::Rows;
 #[cfg(feature = "tls")]
 pub use rustls;

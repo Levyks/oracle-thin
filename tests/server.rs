@@ -60,16 +60,16 @@ async fn errors_have_numbers_and_leave_the_connection_usable() {
     connection.execute(&format!("DROP PROCEDURE {name}"), &[]).await.unwrap();
     assert!(broken);
 
-    let wrong = Connection::connect_with_config(config().credentials("nobody", "x")).await;
+    let wrong = Connection::connect_with(config().credentials("nobody", "x")).await;
     assert_eq!(wrong.unwrap_err().code(), Some(1017));
     let Config { host, port, .. } = config();
-    let wrong = Connection::connect_with_config(Config::new(host, port, "nowhere", "a", "b")).await;
+    let wrong = Connection::connect_with(Config::new(host, port, "nowhere", "a", "b")).await;
     assert_eq!(wrong.unwrap_err().code(), Some(12514));
 }
 
 #[tokio::test]
 async fn values_of_every_size() {
-    let connection = Connection::connect_with_config(config().inline_lobs(true)).await.unwrap();
+    let connection = Connection::connect_with(config().inline_lobs(true)).await.unwrap();
     with_table(
         connection,
         "id NUMBER, text CLOB, bytes BLOB, short VARCHAR2(4000)",
@@ -353,7 +353,7 @@ async fn a_server_that_goes_away_is_noticed() {
         let mut far = tokio::net::TcpStream::connect(behind).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
     });
-    let connection = Connection::connect_with_config(near).await.unwrap();
+    let connection = Connection::connect_with(near).await.unwrap();
     connection.ping().await.unwrap();
     assert!(!connection.is_closed());
     proxy.abort();
@@ -409,11 +409,11 @@ async fn encrypted() {
     let mut encrypted = real;
     (encrypted.host, encrypted.port) = ("localhost".to_owned(), port);
     let tls = TlsConfig::from_pem_file(file.to_str().unwrap()).unwrap();
-    let connection = Connection::connect_with_config(encrypted.clone().tls(tls)).await.unwrap();
+    let connection = Connection::connect_with(encrypted.clone().tls(tls)).await.unwrap();
     let sql = "SELECT RPAD('x', 4000, 'x') FROM dual CONNECT BY LEVEL <= 100";
     assert_eq!(connection.execute(sql, &[]).await.unwrap().rows.len(), 100);
     // Nobody vouches for this certificate.
-    let error = Connection::connect_with_config(encrypted.tls(TlsConfig::new().unwrap())).await;
+    let error = Connection::connect_with(encrypted.tls(TlsConfig::new().unwrap())).await;
     assert!(error.unwrap_err().to_string().contains("certificate"));
 }
 

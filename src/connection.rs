@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -7,19 +8,18 @@ use tokio::sync::{Mutex, MutexGuard};
 use crate::buffer::{Output, text};
 use crate::capabilities::Capabilities;
 use crate::config::Config;
+use crate::convert::{FromRow, FromValue};
 use crate::date;
 use crate::error::{Error, OracleError, Result};
 use crate::handshake;
 use crate::lob::{Lob, Operation};
-use crate::reply::{Asked, Reply, message, utf16};
+use crate::params::{Given, Params};
+use crate::reply::{Asked, Reply, Way, message, utf16};
 use crate::request::{self, Execute, function};
 use crate::rows::Rows;
 use crate::statement::{self, Parsed, StatementKind};
 use crate::value::{ColumnInfo, Declared, OracleType, Row, Value, declare};
 use crate::wire::Wire;
-
-/// How many rows a query returns at first.
-const FIRST_ROWS: u32 = 100;
 
 /// What a statement did.
 #[derive(Clone, Debug)]
@@ -50,6 +50,22 @@ struct Rest {
     last: Option<Row>,
 }
 
+/// The rows of a query that a block opened, a `REF CURSOR`. They can be read once, with
+/// [`Connection::fetch_cursor`], on the connection that it came from.
+#[derive(Clone, Debug)]
+pub struct Cursor(Arc<Run>);
+
+impl Cursor {
+    pub(crate) fn new(cursor: u16, columns: Arc<[ColumnInfo]>) -> Self {
+        let defines = columns.iter().any(|c| c.oracle_type.is_lob());
+        Cursor(Arc::new(Run { cursor, columns, given: AtomicU64::new(0), defines }))
+    }
+
+    pub fn columns(&self) -> &[ColumnInfo] {
+        &self.0.columns
+    }
+}
+
 /// One run of a query. As long as a result refers to it, its rows can be fetched.
 #[derive(Debug)]
 struct Run {
@@ -57,9 +73,43 @@ struct Run {
     columns: Arc<[ColumnInfo]>,
     /// How many rows the server gave out.
     given: AtomicU64,
+    /// The server has to be told how to send the columns before it gives out the first row.
+    defines: bool,
 }
 
 impl QueryResult {
+    /// Reads what a statement put into a place: the first [`Value::Out`] or [`Value::InOut`] of
+    /// its parameters is 0. It is an error if `RETURNING` found no row, or several.
+    pub fn output<T: FromValue>(&self, index: usize) -> Result<T> {
+        let mut values = self.returned(index)?;
+        match (values.pop(), values.len()) {
+            (Some(value), 0) => Ok(value),
+            (None, _) => Err(Error::Data("the statement returned no value".to_owned())),
+            (_, more) => {
+                let count = more + 1;
+                Err(Error::Data(format!("the statement returned {count} values, not one")))
+            }
+        }
+    }
+
+    /// Reads what `RETURNING` put into a place, for each row that was changed.
+    pub fn returned<T: FromValue>(&self, index: usize) -> Result<Vec<T>> {
+        let missing = || Error::Data(format!("the statement had no place {index} to fill"));
+        let values = self.outputs.get(index).ok_or_else(missing)?;
+        let read = values.iter().map(|value| {
+            let read = if value.is_null() { T::null() } else { T::from_value(value.clone()) };
+            read.ok_or_else(|| {
+                let ty = std::any::type_name::<T>();
+                Error::Data(if value.is_null() {
+                    format!("output {index} is NULL, so it can only be read as an Option<{ty}>")
+                } else {
+                    format!("output {index} can't be read as {ty}")
+                })
+            })
+        });
+        read.collect()
+    }
+
     fn new(reply: Reply, run: Option<Arc<Run>>) -> Self {
         let rest = run.map(|run| {
             let more = reply.rows.len() as u64;
@@ -78,6 +128,21 @@ impl QueryResult {
     }
 }
 
+impl QueryResult {
+    /// The result of a query that ran, but gave out no rows yet.
+    fn of(Cursor(run): Cursor) -> Self {
+        QueryResult {
+            columns: Arc::clone(&run.columns),
+            rows: Vec::new(),
+            rows_affected: 0,
+            has_more_rows: true,
+            outputs: Vec::new(),
+            compilation_errors: false,
+            rest: Some(Rest { run, given: 0, last: None }),
+        }
+    }
+}
+
 /// A connection to a database.
 ///
 /// Nothing is saved until [`commit`](Self::commit), as always in Oracle. Calls at the same
@@ -89,12 +154,11 @@ impl QueryResult {
 ///
 /// ```no_run
 /// # async fn run() -> oracle_thin::Result<()> {
-/// use oracle_thin::{Config, Connection, params};
+/// use oracle_thin::Connection;
 ///
-/// let config = Config::new("localhost", 1521, "FREEPDB1", "user", "password");
-/// let connection = Connection::connect_with_config(config).await?;
+/// let connection = Connection::connect("oracle://user:password@localhost/FREEPDB1").await?;
 /// let sql = "SELECT id, name FROM meters WHERE site = :1";
-/// for row in connection.query(sql, params!["north"]).await? {
+/// for row in connection.query(sql, ("north",)).await? {
 ///     println!("{}: {}", row.get::<i64>("id")?, row.get::<String>("name")?);
 /// }
 /// # Ok(())
@@ -119,6 +183,7 @@ struct Inner {
     sequence: u8,
     in_transaction: bool,
     inline_lobs: bool,
+    first_rows: u32,
     /// The statements that the server has ready, by their text.
     statements: Option<LruCache<Box<str>, Cached>>,
     /// Runs of statements that aren't among them any more, but may have rows that somebody wants.
@@ -158,13 +223,13 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
-    /// `address` is like `localhost:1521/FREEPDB1`.
-    pub async fn connect(address: &str, username: &str, password: &str) -> Result<Self> {
-        let config: Config = address.parse()?;
-        Self::connect_with_config(config.credentials(username, password)).await
+    /// Connects to `oracle://user:password@host:port/service`. What else can be in it is with
+    /// [`Config`].
+    pub async fn connect(url: &str) -> Result<Self> {
+        Self::connect_with(url.parse()?).await
     }
 
-    pub async fn connect_with_config(config: Config) -> Result<Self> {
+    pub async fn connect_with(config: Config) -> Result<Self> {
         let (wire, caps) = handshake::connect(&config).await?;
         let size = std::num::NonZeroUsize::new(config.statement_cache_size);
         Ok(Connection(Mutex::new(Inner {
@@ -175,6 +240,7 @@ impl Connection {
             sequence: 2,
             in_transaction: false,
             inline_lobs: config.inline_lobs,
+            first_rows: config.first_rows,
             statements: size.map(LruCache::new),
             open: Vec::new(),
             unused: Vec::new(),
@@ -218,9 +284,8 @@ impl Connection {
     /// Runs a query and returns all of its rows. For more rows than should be in memory at once,
     /// use [`rows`](Self::rows).
     ///
-    /// The parameters are written `:1`, `:2` and so on, or have names, which count in the order
-    /// they appear.
-    pub async fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+    /// See [`Params`] for the ways to give parameters. For none, that is `()`.
+    pub async fn query<'a>(&self, sql: &str, params: impl Params<'a>) -> Result<Vec<Row>> {
         let mut rows = self.rows(sql, params).await?;
         let mut all = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -229,31 +294,103 @@ impl Connection {
         Ok(all)
     }
 
+    /// Runs a query and reads each row as a tuple, or as a type of your own that is [`FromRow`].
+    ///
+    /// ```no_run
+    /// # async fn run(connection: oracle_thin::Connection) -> oracle_thin::Result<()> {
+    /// let sql = "SELECT id, name FROM meters";
+    /// for (id, name) in connection.query_as::<(i64, Option<String>)>(sql, ()).await? {
+    ///     println!("{id}: {name:?}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn query_as<'a, T: FromRow>(
+        &self,
+        sql: &str,
+        params: impl Params<'a>,
+    ) -> Result<Vec<T>> {
+        let mut rows = self.rows(sql, params).await?;
+        let mut all = Vec::new();
+        while let Some(row) = rows.next().await? {
+            all.push(row.read()?);
+        }
+        Ok(all)
+    }
+
+    /// Runs a query that has one row. None or several are an error.
+    pub async fn query_one<'a>(&self, sql: &str, params: impl Params<'a>) -> Result<Row> {
+        let row = self.query_opt(sql, params).await?;
+        row.ok_or_else(|| Error::Data("the query has no row, and one was expected".to_owned()))
+    }
+
+    /// Runs a query that has one row or none. Several are an error.
+    pub async fn query_opt<'a>(&self, sql: &str, params: impl Params<'a>) -> Result<Option<Row>> {
+        let mut rows = self.execute(sql, params).await?.rows;
+        if rows.len() > 1 {
+            return Err(Error::Data("the query has more than one row".to_owned()));
+        }
+        Ok(rows.pop())
+    }
+
     /// Runs a query, and gets its rows as they are needed. Other statements can run in between.
     ///
     /// ```no_run
     /// # async fn run(connection: oracle_thin::Connection) -> oracle_thin::Result<()> {
-    /// let mut rows = connection.rows("SELECT id FROM meters", &[]).await?;
+    /// let mut rows = connection.rows("SELECT id FROM meters", ()).await?;
     /// while let Some(row) = rows.next().await? {
     ///     println!("{}", row.get::<i64>(0)?);
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn rows(&self, sql: &str, params: &[Value]) -> Result<Rows<'_>> {
+    pub async fn rows<'a>(&self, sql: &str, params: impl Params<'a>) -> Result<Rows<'_>> {
         Ok(Rows::new(self, self.execute(sql, params).await?))
     }
 
-    /// Runs any statement. For a query, the result has the first 100 rows, and
-    /// [`fetch_more`](Self::fetch_more) gets the others.
-    pub async fn execute(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
-        self.execute_batch(sql, &[params.to_vec()]).await
+    /// The rows of a query that a block opened.
+    ///
+    /// ```no_run
+    /// # async fn run(connection: oracle_thin::Connection) -> oracle_thin::Result<()> {
+    /// use oracle_thin::{Cursor, OracleType, Value};
+    ///
+    /// let block = "BEGIN OPEN :1 FOR SELECT id FROM meters WHERE site = :2; END;";
+    /// let result = connection.execute(block, (Value::out(OracleType::Cursor), "north")).await?;
+    /// let mut rows = connection.fetch_cursor(result.output::<Cursor>(0)?);
+    /// while let Some(row) = rows.next().await? {
+    ///     println!("{}", row.get::<i64>(0)?);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn fetch_cursor(&self, cursor: Cursor) -> Rows<'_> {
+        Rows::new(self, QueryResult::of(cursor))
+    }
+
+    /// Runs any statement. For a query, the result has the first 100 rows, or as many as
+    /// [`Config::first_rows`] says, and [`fetch_more`](Self::fetch_more) gets the others.
+    pub async fn execute<'a>(&self, sql: &str, params: impl Params<'a>) -> Result<QueryResult> {
+        let params = params.given();
+        self.ready().await?.execute(sql, vec![params]).await
     }
 
     /// Runs a statement once for each list of parameters, in one trip to the server, or in one
     /// for each if it is a block that fills parameters. If one fails, the ones before it have
-    /// worked. A query can't have several.
-    pub async fn execute_batch(&self, sql: &str, rows: &[Vec<Value>]) -> Result<QueryResult> {
+    /// worked, and [`OracleError::worked`] says how many. A query can't have several.
+    ///
+    /// ```no_run
+    /// # async fn run(connection: oracle_thin::Connection) -> oracle_thin::Result<()> {
+    /// let meters = [(1, "north"), (2, "south")];
+    /// connection.execute_batch("INSERT INTO meters (id, site) VALUES (:1, :2)", meters).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn execute_batch<'a>(
+        &self,
+        sql: &str,
+        rows: impl IntoIterator<Item = impl Params<'a>>,
+    ) -> Result<QueryResult> {
+        let rows: Vec<_> = rows.into_iter().map(Params::given).collect();
         if rows.is_empty() {
             return Err(Error::Data("a batch needs at least one list of parameters".to_owned()));
         }
@@ -439,7 +576,7 @@ impl Inner {
         reply.end.error.map_or(Ok(()), |e| Err(Error::Oracle(e)))
     }
 
-    async fn execute(&mut self, sql: &str, rows: &[Vec<Value>]) -> Result<QueryResult> {
+    async fn execute(&mut self, sql: &str, rows: Vec<Given<'_>>) -> Result<QueryResult> {
         let cached = self.statements.as_mut().and_then(|statements| statements.pop(sql));
         let mut statement = cached.unwrap_or_else(|| Cached {
             parsed: statement::parse(sql),
@@ -449,17 +586,31 @@ impl Inner {
             described: None,
             run: Weak::new(),
         });
+        let rows = rows.into_iter().map(|row| row.into_places(&statement.parsed));
+        let rows = match rows.collect::<Result<Vec<_>>>() {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.keep(sql, statement);
+                return Err(e);
+            }
+        };
         if statement.run.strong_count() > 0 {
             // Running it again would take away the rows that are left.
             self.start_over(&mut statement);
         }
-        let fills = rows[0].iter().any(|value| matches!(value, Value::Out(..)));
+        let fills = rows[0].iter().any(Value::is_filled);
         let block = statement.parsed.kind == StatementKind::PlSql;
         let result = if block && fills && rows.len() > 1 {
-            self.one_by_one(sql, &mut statement, rows).await
+            self.one_by_one(sql, &mut statement, &rows).await
         } else {
-            self.run(sql, &mut statement, rows).await
+            self.run(sql, &mut statement, &rows).await
         };
+        self.keep(sql, statement);
+        result
+    }
+
+    /// Puts a statement where it is found the next time.
+    fn keep(&mut self, sql: &str, statement: Cached) {
         let keeps = statement.cursor != 0 && statement.parsed.kind != StatementKind::Ddl;
         match &mut self.statements {
             Some(statements) if keeps => {
@@ -469,7 +620,6 @@ impl Inner {
             }
             _ => self.retire(statement.cursor, statement.run),
         }
-        result
     }
 
     /// Lets go of what the server has for a statement, so that it is parsed anew.
@@ -484,7 +634,7 @@ impl Inner {
         &mut self,
         sql: &str,
         statement: &mut Cached,
-        rows: &[Vec<Value>],
+        rows: &[Cow<'_, [Value]>],
     ) -> Result<QueryResult> {
         let mut all = self.run(sql, statement, &rows[..1]).await?;
         for (worked, row) in rows.iter().enumerate().skip(1) {
@@ -507,7 +657,7 @@ impl Inner {
         &mut self,
         sql: &str,
         statement: &mut Cached,
-        rows: &[Vec<Value>],
+        rows: &[Cow<'_, [Value]>],
     ) -> Result<QueryResult> {
         let query = statement.parsed.kind == StatementKind::Query;
         let ran_before = statement.cursor != 0;
@@ -542,7 +692,7 @@ impl Inner {
         &mut self,
         sql: &str,
         statement: &mut Cached,
-        rows: &[Vec<Value>],
+        rows: &[Cow<'_, [Value]>],
     ) -> Result<QueryResult> {
         let (params, kind) = (statement.parsed.params, statement.parsed.kind);
         if let Some(row) = rows.iter().find(|row| row.len() != params) {
@@ -562,7 +712,7 @@ impl Inner {
             self.start_over(statement);
         }
         let binds = statement.parsed.binds.iter();
-        let filled: Vec<_> = binds.map(|param| matches!(rows[0][*param], Value::Out(..))).collect();
+        let filled: Vec<_> = binds.map(|param| rows[0][*param].is_filled()).collect();
         // A block that fills something needs the declarations each time.
         let fills = kind == StatementKind::PlSql && filled.contains(&true);
         let known = statement.cursor != 0
@@ -576,7 +726,7 @@ impl Inner {
         let mut places = Vec::new();
         for (param, _) in parsed.binds.iter().zip(&filled).filter(|(_, filled)| **filled) {
             let ty = declared[*param].ty;
-            if !ty.can_be_filled() {
+            if !ty.can_be_filled() || ty == OracleType::Cursor && kind != StatementKind::PlSql {
                 return Err(Error::Data(format!("a statement can't fill a {ty:?}")));
             }
             places.push(place(*param, declared[*param]));
@@ -589,10 +739,10 @@ impl Inner {
             return Err(Error::Data(message.to_owned()));
         }
         let asked = match kind {
-            StatementKind::Query => Asked::Rows { most: FIRST_ROWS },
+            StatementKind::Query => Asked::Rows { most: self.first_rows },
             StatementKind::PlSql => {
-                let numbers = parsed.binds.iter().map(|param| param + 1);
-                Asked::Filled { places, filled: numbers.zip(filled).collect() }
+                let ways = parsed.binds.iter().map(|param| (param + 1, Way::of(&rows[0][*param])));
+                Asked::Filled { places, ways: ways.collect() }
             }
             _ if places.is_empty() => Asked::Nothing,
             _ => Asked::Returned(places),
@@ -608,7 +758,7 @@ impl Inner {
             declared: &declared,
             known,
             define: None,
-            prefetch: FIRST_ROWS,
+            prefetch: self.first_rows,
         };
         if let Err(e) = execute.write(&mut out, &self.caps, sequence) {
             // The server wasn't told about these.
@@ -650,7 +800,8 @@ impl Inner {
         statement.columns = Arc::clone(&reply.columns);
         let run = more.then(|| {
             let columns = Arc::clone(&reply.columns);
-            Arc::new(Run { cursor: statement.cursor, columns, given: AtomicU64::new(0) })
+            let given = AtomicU64::new(0);
+            Arc::new(Run { cursor: statement.cursor, columns, given, defines: false })
         });
         statement.run = run.as_ref().map(Arc::downgrade).unwrap_or_default();
         let mut result = QueryResult::new(reply, run);
@@ -675,6 +826,16 @@ impl Inner {
                 }
             }
         }
+        for value in result.outputs.iter_mut().flatten() {
+            if let Value::Cursor(Cursor(run)) = value {
+                if run.defines {
+                    let columns = defined(&run.columns, self.inline_lobs);
+                    let given = AtomicU64::new(0);
+                    *run = Arc::new(Run { cursor: run.cursor, columns, given, defines: true });
+                }
+                self.open.push((run.cursor, Arc::downgrade(run)));
+            }
+        }
         if !self.inline_lobs {
             return Ok(());
         }
@@ -697,7 +858,8 @@ impl Inner {
         if let Some(zone) = self.zone {
             return Ok(zone);
         }
-        let result = Box::pin(self.execute("SELECT DBTIMEZONE FROM dual", &[vec![]])).await?;
+        let result =
+            Box::pin(self.execute("SELECT DBTIMEZONE FROM dual", vec![().given()])).await?;
         let name = result.rows.first().and_then(|row| row[0].as_str()).unwrap_or_default();
         let zone = date::offset(name).ok_or_else(|| {
             Error::Data(format!(
@@ -757,10 +919,10 @@ impl Inner {
             declared: &[],
             known: false,
             define: Some(&columns),
-            prefetch: FIRST_ROWS,
+            prefetch: self.first_rows,
         };
         execute.write(&mut out, &self.caps, sequence)?;
-        let mut reply = Reply::new(self.caps, Asked::Rows { most: FIRST_ROWS }, columns);
+        let mut reply = Reply::new(self.caps, Asked::Rows { most: self.first_rows }, columns);
         let cursor = std::mem::take(&mut statement.cursor);
         self.round(out, &mut reply).await?;
         let more = self.check(&mut reply, cursor, true)?;
@@ -784,10 +946,24 @@ impl Inner {
         }
         let mut out = self.message();
         let sequence = self.sequence();
-        request::call(&mut out, &self.caps, function::FETCH, sequence);
         let most = rows.max(1);
-        out.number(run.cursor);
-        out.number(most);
+        if run.defines && *given == 0 {
+            let execute = Execute {
+                sql: "",
+                parsed: &statement::parse("SELECT"),
+                cursor: run.cursor,
+                rows: &[],
+                declared: &[],
+                known: false,
+                define: Some(&run.columns),
+                prefetch: most,
+            };
+            execute.write(&mut out, &self.caps, sequence)?;
+        } else {
+            request::call(&mut out, &self.caps, function::FETCH, sequence);
+            out.number(run.cursor);
+            out.number(most);
+        }
         let mut reply = Reply::new(self.caps, Asked::Rows { most }, Arc::clone(&run.columns));
         reply.before.clone_from(last);
         // If nobody waits for these rows, they are lost, and the ones after them must not be taken

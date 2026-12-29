@@ -10,10 +10,8 @@ use oracle_thin::*;
 
 pub fn config() -> Config {
     let url = std::env::var("ORACLE_THIN_URL").expect("ORACLE_THIN_URL");
-    let (login, address) = url.trim_start_matches("oracle://").split_once('@').unwrap();
-    let (user, password) = login.split_once(':').unwrap();
-    let config: Config = address.split('?').next().unwrap().parse().unwrap();
-    let config = config.credentials(user, password).session("TIME_ZONE", "+00:00");
+    let config: Config = url.parse().unwrap();
+    let config = config.session("TIME_ZONE", "+00:00");
     match std::env::var("ORACLE_THIN_FIELD_VERSION") {
         Ok(version) => config.newest_field_version(version.parse().unwrap()),
         Err(_) => config,
@@ -26,7 +24,7 @@ pub fn is_older() -> bool {
 }
 
 pub async fn connect() -> Connection {
-    Connection::connect_with_config(config()).await.unwrap()
+    Connection::connect_with(config()).await.unwrap()
 }
 
 pub async fn with_table(

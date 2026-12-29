@@ -39,6 +39,8 @@ pub struct Parsed {
     pub sent: usize,
     /// How many parameters it has.
     pub params: usize,
+    /// The name of each, in upper case, and which one it is.
+    pub names: HashMap<String, usize>,
 }
 
 /// `:1` is the first parameter and `:2` the second. Names count in the order they first
@@ -87,8 +89,9 @@ pub fn parse(sql: &str) -> Parsed {
     if numbered {
         binds.iter_mut().for_each(|index| *index = numbers[*index]);
         params = numbers.iter().max().map_or(0, |last| last + 1);
+        names.values_mut().for_each(|index| *index = numbers[*index]);
     }
-    Parsed { kind, sent: sent.unwrap_or(binds.len()), binds, params }
+    Parsed { kind, sent: sent.unwrap_or(binds.len()), binds, params, names }
 }
 
 fn kind(word: &str) -> StatementKind {

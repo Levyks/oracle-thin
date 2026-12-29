@@ -19,9 +19,12 @@ pub enum ServiceMethod {
 /// use oracle_thin::Config;
 ///
 /// let config = Config::new("localhost", 1521, "FREEPDB1", "user", "password");
-/// let same: Config = "localhost:1521/FREEPDB1".parse()?;
-/// let same = same.credentials("user", "password");
-/// # assert_eq!(config.host, same.host);
+/// let same: Config = "oracle://user:password@localhost:1521/FREEPDB1".parse()?;
+/// // As other programs write it.
+/// let same_again: Config = "localhost:1521/FREEPDB1".parse()?;
+/// let same_again = same_again.credentials("user", "password");
+/// # assert_eq!((&config.host, &config.username), (&same.host, &same.username));
+/// # assert_eq!((&config.host, &config.username), (&same_again.host, &same_again.username));
 /// # Ok::<_, oracle_thin::Error>(())
 /// ```
 #[derive(Clone)]
@@ -35,6 +38,7 @@ pub struct Config {
     pub(crate) packet_size: u32,
     pub(crate) statement_cache_size: usize,
     pub(crate) inline_lobs: bool,
+    pub(crate) first_rows: u32,
     pub(crate) session: Vec<(String, String)>,
     pub(crate) newest_field_version: u8,
     #[cfg(feature = "tls")]
@@ -70,6 +74,7 @@ impl Config {
             packet_size: 65_535,
             statement_cache_size: 20,
             inline_lobs: false,
+            first_rows: 100,
             session: Vec::new(),
             newest_field_version: u8::MAX,
             #[cfg(feature = "tls")]
@@ -107,6 +112,12 @@ impl Config {
     /// locators, and each needs another trip to the server.
     pub fn inline_lobs(mut self, inline: bool) -> Self {
         self.inline_lobs = inline;
+        self
+    }
+
+    /// How many rows of a query come together with its first answer. 100 unless set.
+    pub fn first_rows(mut self, rows: u32) -> Self {
+        self.first_rows = rows.max(1);
         self
     }
 
@@ -150,12 +161,85 @@ impl Config {
     }
 }
 
-/// `host:port/service_name`, `host/service_name` or `host:port:sid`.
+/// Reads the part of a URL before it, where `%40` stands for `@` and so on.
+fn decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        rest = after;
+        if *first == b'%' {
+            let (digits, after) = rest.split_first_chunk::<2>()?;
+            let digits = digits.iter().map(|d| char::from(*d).to_digit(16));
+            let byte = digits.collect::<Option<Vec<_>>>()?;
+            bytes.push((byte[0] * 16 + byte[1]) as u8);
+            rest = after;
+        } else {
+            bytes.push(*first);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+impl Config {
+    /// Reads what follows `oracle://`.
+    fn from_url(rest: &str) -> Result<Self> {
+        // The text may have a password, so no message shows it.
+        let bad = |why: &str| Error::Config(format!("the URL of the database {why}"));
+        let decode = |text: &str| decode(text).ok_or_else(|| bad("has a `%` that means nothing"));
+        let (rest, options) = rest.split_once('?').unwrap_or((rest, ""));
+        let (login, address) = rest.rsplit_once('@').unwrap_or(("", rest));
+        let (user, password) = login.split_once(':').unwrap_or((login, ""));
+        let (host, service) = address.split_once('/').ok_or_else(|| bad("needs a service"))?;
+        let address = format!("{host}/{}", decode(service)?);
+        let config: Config = address.parse()?;
+        let mut config = config.credentials(decode(user)?, decode(password)?);
+        for option in options.split('&').filter(|option| !option.is_empty()) {
+            let (name, value) = option.split_once('=').unwrap_or((option, ""));
+            let value = decode(value)?;
+            match (name, &*value) {
+                ("sid", _) => config.service = ServiceMethod::Sid(value),
+                ("connect_timeout", _) => {
+                    let seconds =
+                        value.parse().map_err(|_| bad("has a timeout without seconds"))?;
+                    config = config.connect_timeout(Duration::from_secs(seconds));
+                }
+                #[cfg(feature = "tls")]
+                ("tls", "true") => {
+                    if config.tls.is_none() {
+                        config = config.tls(TlsConfig::new()?);
+                    }
+                }
+                #[cfg(feature = "tls")]
+                ("tls_certificates", path) => {
+                    config = config.tls(TlsConfig::from_pem_file(path)?);
+                }
+                ("tls", "false") => {}
+                #[cfg(not(feature = "tls"))]
+                ("tls" | "tls_certificates", _) => {
+                    return Err(bad("asks for encryption, which needs the feature `tls`"));
+                }
+                _ => return Err(bad(&format!("has an unknown option, `{name}`"))),
+            }
+        }
+        Ok(config)
+    }
+}
+
+/// One of these:
+///
+/// - `oracle://user:password@host:port/service_name`. Characters with a meaning in a URL are
+///   written like `%40`. These options can follow after `?`, with `&` between them:
+///   `connect_timeout=5` in seconds, `sid=…` in place of the service, `tls=true`, and
+///   `tls_certificates=…` with the path of a PEM file.
+/// - `host:port/service_name`, `host/service_name` or `host:port:sid`, without a user.
 impl FromStr for Config {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self> {
         let bad = |why: &str| Error::Config(format!("`{text}` {why}"));
+        if let Some(rest) = text.trim().strip_prefix("oracle://") {
+            return Config::from_url(rest);
+        }
         let rest = text.trim().trim_start_matches('/');
         let (address, service) = match rest.split_once('/') {
             Some((address, name)) => (address, ServiceMethod::ServiceName(name.to_owned())),
@@ -200,6 +284,24 @@ mod tests {
         for bad in ["", "db", "db:1522", "db:x/orders", "/orders", "db/"] {
             assert!(bad.parse::<Config>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn urls() {
+        let parse = |text: &str| text.parse::<Config>();
+        let config =
+            parse("oracle://me:p%40ss%2Fw%C3%B6rd@db:1522/orders?connect_timeout=3").unwrap();
+        assert_eq!((&*config.host, config.port), ("db", 1522));
+        assert_eq!((&*config.username, &*config.password), ("me", "p@ss/wörd"));
+        assert_eq!(config.connect_timeout, Duration::from_secs(3));
+        let config = parse("oracle://me:a@[::1]/x?sid=ORCL&tls=false").unwrap();
+        assert_eq!(config.service, ServiceMethod::Sid("ORCL".to_owned()));
+        for bad in ["me:secret@db", "me:secret%4@db/x", "me:secret@db/x?tls=maybe", "a:secret@/x"] {
+            let error = parse(&format!("oracle://{bad}")).unwrap_err().to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
+        #[cfg(feature = "tls")]
+        assert!(parse("oracle://me:a@db/x?tls=true").unwrap().tls.is_some());
     }
 
     #[test]

@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::convert::FromValue;
+use crate::connection::Cursor;
+use crate::convert::{FromRow, FromValue};
 use crate::date::{DateTime, Interval};
 use crate::error::{Error, Result};
 use crate::lob::Lob;
@@ -22,6 +24,8 @@ pub enum OracleType {
     Char = 96,
     BinaryFloat = 100,
     BinaryDouble = 101,
+    /// A `REF CURSOR`: the rows of a query that a block opened.
+    Cursor = 102,
     Clob = 112,
     Blob = 113,
     Json = 119,
@@ -49,6 +53,7 @@ impl OracleType {
             Char,
             BinaryFloat,
             BinaryDouble,
+            Cursor,
             Clob,
             Blob,
             Json,
@@ -78,6 +83,7 @@ impl OracleType {
                 | Date
                 | Raw
                 | BinaryDouble
+                | Cursor
                 | Clob
                 | Blob
                 | Timestamp
@@ -117,9 +123,15 @@ pub enum Value {
     Interval(Interval),
     Lob(Lob),
     /// Only as a parameter: a place that the statement fills, of a type and with the most
-    /// bytes it may have. For `RETURNING ... INTO`, and for the `OUT` parameters of blocks. One
-    /// that is `IN OUT` needs two parameters.
+    /// bytes it may have. For `RETURNING ... INTO`, and for the `OUT` parameters of blocks. See
+    /// [`Value::out`].
     Out(OracleType, u32),
+    /// Only as a parameter that a block reads and fills: its value, and the most bytes that the
+    /// new one may have. See [`Value::in_out`].
+    InOut(Box<Value>, u32),
+    /// The rows of a query that a block opened, see
+    /// [`Connection::fetch_cursor`](crate::Connection::fetch_cursor).
+    Cursor(Cursor),
 }
 
 /// How a parameter is declared to the server.
@@ -140,6 +152,26 @@ impl Declared {
 }
 
 impl Value {
+    /// The longest text or bytes that a block can put into a parameter.
+    const LONGEST: u32 = 32_767;
+
+    /// A place that a statement fills, with room for the longest value. With a server that is set
+    /// to the older limit of 4000 bytes, `RETURNING` works too.
+    pub fn out(ty: OracleType) -> Self {
+        Value::Out(ty, Value::LONGEST)
+    }
+
+    /// A parameter that is `IN OUT` for a block. If it is NULL, use [`Value::NullOf`] to tell of
+    /// what type, unless it is a text.
+    pub fn in_out(value: impl Into<Value>) -> Self {
+        Value::InOut(Box::new(value.into()), Value::LONGEST)
+    }
+
+    /// Whether the statement puts something there.
+    pub(crate) fn is_filled(&self) -> bool {
+        matches!(self, Value::Out(..) | Value::InOut(..))
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null | Value::NullOf(_))
     }
@@ -169,6 +201,11 @@ impl Value {
             Value::Interval(_) => (OracleType::IntervalDs, 11),
             Value::Lob(lob) => (lob.ty(), 112),
             Value::Out(ty, size) => (*ty, fixed_size(*ty).unwrap_or(*size)),
+            Value::InOut(value, most) => {
+                let Declared { ty, size } = value.declared().unwrap_or(Declared::NULL);
+                (ty, fixed_size(ty).unwrap_or(size.max(*most)))
+            }
+            Value::Cursor(_) => (OracleType::Cursor, 4),
         };
         Some(Declared { ty, size })
     }
@@ -211,14 +248,14 @@ fn fixed_size(ty: OracleType) -> Option<u32> {
         OracleType::IntervalYm => 5,
         OracleType::TimestampTz => 13,
         OracleType::Clob | OracleType::Blob => 112,
-        OracleType::Boolean => 4,
+        OracleType::Boolean | OracleType::Cursor => 4,
         _ => return None,
     })
 }
 
 /// Finds one declaration for the values of a parameter in every row of a batch. `None` if all of
 /// them are NULL and don't say of what type.
-pub fn declare(rows: &[Vec<Value>], index: usize) -> Result<Option<Declared>> {
+pub fn declare(rows: &[Cow<'_, [Value]>], index: usize) -> Result<Option<Declared>> {
     let mut declared: Option<Declared> = None;
     for value in rows.iter().filter_map(|row| row.get(index)?.declared()) {
         match &mut declared {
@@ -249,38 +286,31 @@ macro_rules! from {
 from!(
     &str: v => Value::String(v.to_owned()),
     String: v => Value::String(v),
+    &String: v => Value::String(v.clone()),
+    Cow<'_, str>: v => Value::String(v.into_owned()),
+    char: v => Value::String(v.into()),
     Vec<u8>: v => Value::Bytes(v),
     &[u8]: v => Value::Bytes(v.to_vec()),
+    i8: v => Value::Integer(v.into()),
+    i16: v => Value::Integer(v.into()),
     i32: v => Value::Integer(v.into()),
+    u8: v => Value::Integer(v.into()),
+    u16: v => Value::Integer(v.into()),
     u32: v => Value::Integer(v.into()),
     i64: v => Value::Integer(v),
     u64: v => Value::Number(v.into()),
+    f32: v => Value::Float(v.into()),
     f64: v => Value::Float(v),
     bool: v => Value::Boolean(v),
     Number: v => Value::Number(v),
     Interval: v => Value::Interval(v),
     Lob: v => Value::Lob(v),
+    DateTime: v => Value::Timestamp(v),
 );
 impl<T: Into<Value>> From<Option<T>> for Value {
     fn from(value: Option<T>) -> Self {
         value.map_or(Value::Null, T::into)
     }
-}
-
-/// Makes the parameters of a statement out of values of different types.
-///
-/// ```
-/// use oracle_thin::params;
-///
-/// let name: Option<&str> = None;
-/// let values = params![7, "north", name, 1.5];
-/// assert_eq!(values.len(), 4);
-/// ```
-#[macro_export]
-macro_rules! params {
-    ($($value:expr),* $(,)?) => {
-        &[$($crate::Value::from($value)),*]
-    };
 }
 
 /// A column of a result.
@@ -333,6 +363,11 @@ impl Row {
                 format!("`{name}` is a {oracle_type:?}, and this value can't be read as {what}")
             })
         })
+    }
+
+    /// Reads the whole row, as a tuple or a type of your own that is [`FromRow`].
+    pub fn read<T: FromRow>(&self) -> Result<T> {
+        T::from_row(self)
     }
 
     pub fn columns(&self) -> &[ColumnInfo] {

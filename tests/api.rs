@@ -1,0 +1,282 @@
+//! What makes the driver comfortable: parameters, rows as types, procedures and pools. Needs a
+//! server, as `server.rs` does.
+
+mod common;
+
+use common::{connect, with_table};
+use oracle_thin::*;
+
+#[tokio::test]
+async fn parameters() {
+    let connection = connect().await;
+    let sql = "SELECT :a || '-' || :b || '-' || :a FROM dual";
+    for params in [params! { a: "x", b: "y" }, [("B", "y"), (":a", "x")].into_iter().collect()] {
+        let row = connection.query_one(sql, params).await.unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "x-y-x");
+    }
+    let none: Option<&str> = None;
+    let row = connection.query_one(sql, (none, String::from("é"))).await.unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "-é-");
+    let error = connection.query(sql, params! { a: 1 }).await.unwrap_err();
+    assert!(error.to_string().contains("`:B` has no value"), "{error}");
+    let error = connection.query(sql, (1,)).await.unwrap_err();
+    assert!(error.to_string().contains("has 2 parameters, not 1"), "{error}");
+    // Nothing of it was sent, and what was known of the statement stays.
+    assert_eq!(connection.query(sql, params![1, 2]).await.unwrap().len(), 1);
+    let sql = "SELECT :1, :2, :3, :4, :5, :6 FROM dual";
+    let values = (1_i8, 'c', 2.5_f32, 7_u16, &String::from("s"), &[1_u8, 2][..]);
+    let row = connection.query_one(sql, values).await.unwrap();
+    type Read = (i8, String, f64, u16, String, Vec<u8>);
+    let read = row.read::<Read>().unwrap();
+    assert_eq!(read, (1, "c".to_owned(), 2.5, 7, "s".to_owned(), vec![1, 2]));
+}
+
+#[derive(Debug, PartialEq)]
+struct Meter {
+    id: i64,
+    name: Option<String>,
+}
+
+impl FromRow for Meter {
+    fn from_row(row: &Row) -> Result<Self> {
+        Ok(Meter { id: row.get("id")?, name: row.get("name")? })
+    }
+}
+
+#[tokio::test]
+async fn rows_as_types() {
+    with_table(connect().await, "id NUMBER, name VARCHAR2(9)", async |connection, table| {
+        let insert = format!("INSERT INTO {table} VALUES (:id, :name)");
+        let some = (0..250).map(|id| (id, format!("n{id}")));
+        assert_eq!(connection.execute_batch(&insert, some).await.unwrap().rows_affected, 250);
+        let named = (250..260).map(|id| params! { name: None::<&str>, id: id });
+        assert_eq!(connection.execute_batch(&insert, named).await.unwrap().rows_affected, 10);
+
+        let sql = format!("SELECT id, name FROM {table} WHERE id >= :1 ORDER BY id");
+        let meters: Vec<Meter> = connection.query_as(&sql, (0,)).await.unwrap();
+        assert_eq!(meters.len(), 260);
+        assert_eq!(meters[7], Meter { id: 7, name: Some("n7".to_owned()) });
+        assert_eq!(meters[259], Meter { id: 259, name: None });
+        let pairs = connection.query_as::<(u8, Option<String>)>(&sql, (258,)).await;
+        // It doesn't fit.
+        assert!(pairs.is_err());
+        let pairs = connection.query_as::<(u16, Option<String>)>(&sql, (258,)).await.unwrap();
+        assert_eq!(pairs, [(258, None), (259, None)]);
+        let error = connection.query_as::<(i64,)>(&sql, (258,)).await.unwrap_err();
+        assert!(error.to_string().contains("2 columns"), "{error}");
+
+        let row = connection.query_opt(&sql, (259,)).await.unwrap().unwrap();
+        assert_eq!(row.read::<Meter>().unwrap(), meters[259]);
+        assert!(connection.query_opt(&sql, (260,)).await.unwrap().is_none());
+        assert!(connection.query_opt(&sql, (258,)).await.is_err());
+        assert!(connection.query_one(&sql, (260,)).await.is_err());
+        assert!(connection.query_one(&sql, (0,)).await.is_err());
+
+        let update = format!("UPDATE {table} SET id = -id WHERE id > :1 RETURNING id INTO :2");
+        let out = || Value::out(OracleType::Number);
+        let result = connection.execute(&update, (257, out())).await.unwrap();
+        let mut returned = result.returned::<i64>(0).unwrap();
+        returned.sort_unstable();
+        assert_eq!(returned, [-259, -258]);
+        assert!(result.output::<i64>(0).is_err());
+        assert!(result.output::<i64>(1).is_err());
+        let result = connection.execute(&update, (256, out())).await.unwrap();
+        assert_eq!(result.output::<i64>(0).unwrap(), -257);
+        let result = connection.execute(&update, (1000, out())).await.unwrap();
+        assert!(result.returned::<i64>(0).unwrap().is_empty());
+        assert!(result.output::<i64>(0).is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn both_ways() {
+    let connection = connect().await;
+    let block = "DECLARE
+                     PROCEDURE p(a IN OUT NUMBER, b IN OUT VARCHAR2, c OUT DATE, d IN NUMBER,
+                                 e IN OUT RAW, f IN OUT TIMESTAMP) IS
+                     BEGIN
+                         a := a * d; b := b || b; c := DATE '2026-01-02';
+                         e := NVL(e, HEXTORAW('AB')); f := f + INTERVAL '1' DAY;
+                     END;
+                 BEGIN p(:a, :b, :c, :d, :e, :f); END;";
+    let at = DateTime {
+        year: 2026,
+        month: 1,
+        day: 31,
+        hour: 1,
+        minute: 2,
+        second: 3,
+        nanosecond: 4000,
+        zone: None,
+    };
+    for i in 1..4_i64 {
+        let text = "é".repeat(100 * i as usize);
+        let params = params! {
+            a: Value::in_out(i),
+            b: Value::in_out(&text),
+            c: Value::out(OracleType::Date),
+            d: 10,
+            e: Value::in_out(Value::NullOf(OracleType::Raw)),
+            f: Value::in_out(at),
+        };
+        let result = connection.execute(block, params).await.unwrap();
+        assert_eq!(result.output::<i64>(0).unwrap(), i * 10);
+        assert_eq!(result.output::<String>(1).unwrap(), text.repeat(2));
+        assert_eq!(result.output::<DateTime>(2).unwrap().day, 2);
+        assert_eq!(result.output::<Vec<u8>>(3).unwrap(), [0xab]);
+        assert_eq!(result.output::<DateTime>(4).unwrap(), DateTime { month: 2, day: 1, ..at });
+    }
+    // One for each list of a batch.
+    let double = "BEGIN :1 := :1 * 2; END;";
+    let rows = (1..4).map(|i| (Value::in_out(i),));
+    let result = connection.execute_batch(double, rows).await.unwrap();
+    assert_eq!(result.returned::<i64>(0).unwrap(), [2, 4, 6]);
+    let result = connection.execute(double, (Value::in_out(None::<i64>),)).await.unwrap();
+    assert_eq!(result.output::<Option<String>>(0).unwrap(), None);
+
+    for (sql, value, says) in [
+        ("BEGIN :1 := :1 * 2; END;", Value::out(OracleType::Number), "read and filled"),
+        ("DECLARE x NUMBER; BEGIN x := :1; END;", Value::in_out(1), "only read"),
+        ("DECLARE x NUMBER; BEGIN x := :1; END;", Value::out(OracleType::Number), "is read by"),
+        ("BEGIN :1 := 1; END;", Value::from(1), "is filled by"),
+    ] {
+        let error = connect().await.execute(sql, (value,)).await.unwrap_err().to_string();
+        assert!(error.contains(says), "{sql}: {error}");
+    }
+    let sql = "SELECT :1 FROM dual";
+    assert!(connection.execute(sql, (Value::in_out(1),)).await.is_err());
+    connection.query(sql, (1,)).await.unwrap();
+}
+
+#[tokio::test]
+async fn cursors() {
+    let connection = connect().await;
+    let cursor = || Value::out(OracleType::Cursor);
+    let block = "BEGIN
+                     OPEN :a FOR SELECT LEVEL AS id, 'n' || LEVEL AS name FROM dual
+                         CONNECT BY LEVEL <= :n;
+                     OPEN :b FOR SELECT TO_CLOB(RPAD('é', 3000, 'x')) AS body, 1 AS id FROM dual
+                         CONNECT BY LEVEL <= 120;
+                     OPEN :c FOR SELECT 1 AS id FROM dual WHERE 1 = 0;
+                 END;";
+    // More often than statements may be open, so they have to be closed.
+    for round in 0..120 {
+        let n = 1500 * i64::from(round % 30 == 0) + 1;
+        let result = connection.execute(block, params![cursor(), n, cursor(), cursor()]).await;
+        let result = result.unwrap_or_else(|e| panic!("round {round}: {e}"));
+        let [a, b, c] = [0, 1, 2].map(|i| result.output::<Cursor>(i).unwrap());
+        assert_eq!(a.columns()[1].name, "NAME");
+        drop(result);
+        if round % 30 != 0 {
+            continue;
+        }
+        let again = a.clone();
+        let (mut a, mut b, mut c) =
+            (connection.fetch_cursor(a), connection.fetch_cursor(b), connection.fetch_cursor(c));
+        assert!(c.next().await.unwrap().is_none());
+        for i in 1..=n {
+            let row = a.next().await.unwrap().unwrap();
+            assert_eq!(row.read::<(i64, String)>().unwrap(), (i, format!("n{i}")));
+            if i <= 120 {
+                // Both at the same time.
+                let row = b.next().await.unwrap().unwrap();
+                let lob = row.get::<Lob>("body").unwrap();
+                assert_eq!((lob.size(), row.get::<i64>("id").unwrap()), (3000, 1));
+                if i == 120 {
+                    let text = connection.read_lob(&lob).await.unwrap();
+                    assert_eq!(text.as_str().unwrap().chars().count(), 3000);
+                }
+            }
+        }
+        assert!(a.next().await.unwrap().is_none());
+        assert!(b.next().await.unwrap().is_none());
+        // The rows are gone.
+        assert!(connection.fetch_cursor(again).next().await.is_err());
+    }
+
+    let inline = Connection::connect_with(common::config().inline_lobs(true)).await.unwrap();
+    let result = inline.execute(block, params![cursor(), 1, cursor(), cursor()]).await.unwrap();
+    let mut rows = inline.fetch_cursor(result.output::<Cursor>(1).unwrap());
+    let long = rows.next().await.unwrap().unwrap().get::<String>("body").unwrap();
+    assert_eq!(long.chars().count(), 3000);
+
+    // One that nobody opened, one from elsewhere, and one in a query.
+    let result = connection.execute("BEGIN :1 := NULL; END;", (cursor(),)).await;
+    if let Ok(result) = result {
+        assert!(result.output::<Option<Cursor>>(0).unwrap().is_none());
+    }
+    let open = "BEGIN OPEN :1 FOR SELECT 1 FROM dual; END;";
+    let result = connection.execute(open, (cursor(),)).await.unwrap();
+    let elsewhere = inline.fetch_cursor(result.output::<Cursor>(0).unwrap()).next().await;
+    assert!(elsewhere.is_err());
+    let nested = connection.query("SELECT CURSOR(SELECT 1 FROM dual) AS c FROM dual", ()).await;
+    assert!(nested.unwrap_err().to_string().contains("column C: the type CURSOR"));
+    connection.query("SELECT 1 FROM dual", ()).await.unwrap();
+}
+
+#[tokio::test]
+async fn first_rows() {
+    let sql = "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000";
+    for first in [1, 7, 1000, 5000] {
+        let connection =
+            Connection::connect_with(common::config().first_rows(first)).await.unwrap();
+        for _ in 0..2 {
+            let result = connection.execute(sql, ()).await.unwrap();
+            assert_eq!(result.rows.len(), first.min(1000) as usize);
+            assert_eq!(connection.query(sql, ()).await.unwrap().len(), 1000);
+        }
+    }
+}
+
+#[cfg(feature = "deadpool")]
+#[tokio::test]
+async fn pools() {
+    use std::time::Duration;
+
+    let columns = "id NUMBER";
+    with_table(connect().await, columns, async |_, table| {
+        let pool: Pool = common::config().pool(1);
+        let sid = "SELECT SYS_CONTEXT('USERENV', 'SID') FROM dual";
+        let insert = format!("INSERT INTO {table} VALUES (1)");
+        let first = {
+            let connection = pool.get().await.unwrap();
+            connection.execute(&insert, ()).await.unwrap();
+            connection.query_one(sid, ()).await.unwrap().get::<String>(0).unwrap()
+        };
+        {
+            // The same one, without what wasn't saved.
+            let connection = pool.get().await.unwrap();
+            let again = connection.query_one(sid, ()).await.unwrap().get::<String>(0).unwrap();
+            assert_eq!(first, again);
+            let count = format!("SELECT COUNT(*) FROM {table}");
+            let count = connection.query_one(&count, ()).await.unwrap();
+            assert_eq!(count.get::<i64>(0).unwrap(), 0);
+            let endless = "SELECT COUNT(*) FROM all_objects a, all_objects b, all_objects c";
+            let call = connection.query(endless, ());
+            assert!(tokio::time::timeout(Duration::from_millis(300), call).await.is_err());
+        }
+        // The one that was cancelled can be used again.
+        let connection = pool.get().await.unwrap();
+        let again = connection.query_one(sid, ()).await.unwrap().get::<String>(0).unwrap();
+        assert_eq!(first, again);
+        connection.execute("ALTER SESSION SET nls_date_format = 'YYYY'", ()).await.unwrap();
+    })
+    .await;
+}
+
+#[cfg(all(feature = "json", feature = "uuid"))]
+#[tokio::test]
+async fn json_and_uuids() {
+    let columns = "id RAW(16), data VARCHAR2(4000) CHECK (data IS JSON)";
+    with_table(connect().await, columns, async |connection, table| {
+        let id = uuid::Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        let data = serde_json::json!({ "a": [1, 2.5, null], "é": "x" });
+        let insert = format!("INSERT INTO {table} VALUES (:1, :2)");
+        connection.execute(&insert, (id, data.clone())).await.unwrap();
+        let sql = format!("SELECT id, data FROM {table} WHERE id = :1");
+        let row = connection.query_one(&sql, (id,)).await.unwrap();
+        assert_eq!(row.read::<(uuid::Uuid, serde_json::Value)>().unwrap(), (id, data));
+    })
+    .await;
+}

@@ -113,7 +113,7 @@ async fn record() {
     let answers = Arc::new(Mutex::new(Vec::new()));
     let port = proxy(server.to_owned(), Arc::clone(&answers)).await;
     let config = Config::new("127.0.0.1", port, service, user, password).inline_lobs(true);
-    let connection = Connection::connect_with_config(config).await.unwrap();
+    let connection = Connection::connect_with(config).await.unwrap();
     std::fs::create_dir_all(folder()).unwrap();
     let save = |names: &[&str]| {
         let answers: Vec<_> = answers.lock().unwrap().drain(..).collect();
@@ -245,7 +245,7 @@ fn cases() -> Vec<Case> {
             "filled",
             answer(|| Asked::Filled {
                 places: places(&filled()),
-                filled: (1..6).map(|n| (n, true)).collect(),
+                ways: (1..6).map(|n| (n, crate::reply::Way::Out)).collect(),
             }),
         );
         let read = Operation::Read { offset: 1, amount: 1 };

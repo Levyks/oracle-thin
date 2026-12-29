@@ -46,16 +46,36 @@ pub enum Asked {
     },
     /// The rows that a statement changed, of which it puts something into each place.
     Returned(Vec<ColumnInfo>),
-    /// What a block puts into its places. `filled` has the number of each parameter, in the order
-    /// that the block has them, and whether it is one of them.
+    /// What a block puts into its places. `ways` has the number of each parameter, in the order
+    /// that the block has them, and which way it goes.
     Filled {
         places: Vec<ColumnInfo>,
-        filled: Vec<(usize, bool)>,
+        ways: Vec<(usize, Way)>,
     },
     Lob {
         operation: Operation,
         locator: usize,
     },
+}
+
+/// Which way a parameter of a block goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    In,
+    Out,
+    InOut,
+}
+
+impl Way {
+    pub fn of(value: &Value) -> Self {
+        match value {
+            // Opening a cursor reads the variable too, to see whether it has one already.
+            Value::Out(OracleType::Cursor, _) => Way::InOut,
+            Value::Out(..) => Way::Out,
+            Value::InOut(..) => Way::InOut,
+            _ => Way::In,
+        }
+    }
 }
 
 /// How a call ended.
@@ -276,18 +296,21 @@ impl Reply {
             input.skip(length)?;
         }
         let directions = input.take(count)?;
-        let Asked::Filled { filled, .. } = &self.asked else { return Ok(()) };
-        if directions.len() != filled.len() {
-            return Err(Error::Protocol(format!("{count} parameters of {}", filled.len())));
+        let Asked::Filled { ways, .. } = &self.asked else { return Ok(()) };
+        if directions.len() != ways.len() {
+            return Err(Error::Protocol(format!("{count} parameters of {}", ways.len())));
         }
         const INPUT: u8 = 32;
         const OUTPUT: u8 = 16;
-        for (direction, (number, filled)) in directions.iter().zip(filled) {
-            let problem = match (*direction, filled) {
-                (INPUT, false) | (OUTPUT, true) => continue,
-                (INPUT, true) => "is read by the block, but a `Value::Out` has no value",
-                (OUTPUT, false) => "is filled by the block, which needs a `Value::Out`",
-                _ => "is IN OUT for the block, which needs two parameters: one for each way",
+        for (direction, (number, way)) in directions.iter().zip(ways) {
+            let problem = match (*direction, way) {
+                // What was sent for one that is only filled doesn't matter.
+                (INPUT, Way::In) | (OUTPUT, Way::Out | Way::InOut) => continue,
+                (INPUT, Way::Out) => "is read by the block, but a `Value::Out` has no value",
+                (INPUT, Way::InOut) => "is only read by the block, so it can't be `Value::InOut`",
+                (OUTPUT, Way::In) => "is filled by the block, which needs a `Value::Out`",
+                (_, Way::InOut) => continue,
+                _ => "is read and filled by the block, which needs a `Value::InOut`",
             };
             return Err(Error::Data(format!("parameter {number} {problem}")));
         }
@@ -414,6 +437,15 @@ impl Reply {
         }
         if column.size == 0 && !matches!(ty, Long | LongRaw) {
             return Ok(Value::Null);
+        }
+        if ty == Cursor {
+            // Its length, which says nothing.
+            input.skip(1)?;
+            let columns = describe(input, &self.caps)?;
+            return Ok(match input.number()? as u16 {
+                0 => Value::Null,
+                number => Value::Cursor(crate::connection::Cursor::new(number, columns.into())),
+            });
         }
         if ty == Rowid && fetches {
             return rowid(input);
@@ -666,10 +698,12 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
         input.skip_numbers(1)?;
         input.skip(2)?;
     }
-    let oracle_type = OracleType::from_number(number).ok_or_else(|| {
+    // One for each row would soon be more than a server allows.
+    let known = OracleType::from_number(number).filter(|ty| *ty != OracleType::Cursor);
+    let oracle_type = known.ok_or_else(|| {
         let ty = match number {
             _ if object.is_some() && !type_name.is_empty() => format!("{schema}.{type_name}"),
-            102 => "REF CURSOR".to_owned(),
+            102 => "CURSOR".to_owned(),
             114 => "BFILE".to_owned(),
             127 => "VECTOR".to_owned(),
             // Also the `ROWID` of a table that is organized as an index.
@@ -705,6 +739,7 @@ fn decode(column: &ColumnInfo, bytes: &[u8], caps: &Capabilities) -> Result<Valu
         TimestampTz | TimestampLtz => Value::Timestamp(DateTime::from_bytes(bytes, true)?),
         Boolean => Value::Boolean(bytes.last() == Some(&1)),
         Json => return Err(Error::Protocol("JSON without a locator".to_owned())),
+        OracleType::Cursor => return Err(Error::Protocol("a cursor in a row".to_owned())),
         IntervalYm => Value::String(months(sized(bytes)?)),
         IntervalDs => Value::Interval(Interval::from_bytes(sized(bytes)?)),
     })

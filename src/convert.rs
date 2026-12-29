@@ -1,9 +1,11 @@
 //! Reading values as types of Rust, and the types of other crates.
 
+use crate::connection::Cursor;
 use crate::date::{DateTime, Interval};
+use crate::error::{Error, Result};
 use crate::lob::Lob;
 use crate::number::Number;
-use crate::value::Value;
+use crate::value::{Row, Value};
 
 /// A type that a value can be read as, with [`Row::get`](crate::Row::get).
 ///
@@ -26,6 +28,62 @@ impl<T: FromValue> FromValue for Option<T> {
     fn null() -> Option<Self> {
         Some(None)
     }
+}
+
+/// A type that a row can be read as, with [`Row::read`] and
+/// [`Connection::query_as`](crate::Connection::query_as). Tuples are, with a value for each column.
+///
+/// ```
+/// use oracle_thin::{FromRow, Result, Row};
+///
+/// struct Meter {
+///     id: i64,
+///     name: Option<String>,
+/// }
+///
+/// impl FromRow for Meter {
+///     fn from_row(row: &Row) -> Result<Self> {
+///         Ok(Meter { id: row.get("id")?, name: row.get("name")? })
+///     }
+/// }
+/// ```
+pub trait FromRow: Sized {
+    fn from_row(row: &Row) -> Result<Self>;
+}
+
+impl FromRow for Row {
+    fn from_row(row: &Row) -> Result<Self> {
+        Ok(row.clone())
+    }
+}
+
+macro_rules! tuples {
+    ($($count:literal $($t:ident $i:tt)+;)*) => { $(
+        impl<$($t: FromValue),+> FromRow for ($($t,)+) {
+            fn from_row(row: &Row) -> Result<Self> {
+                let columns = row.values().len();
+                if columns != $count {
+                    let message = format!("a row of {columns} columns isn't a tuple of {}", $count);
+                    return Err(Error::Data(message));
+                }
+                Ok(($(row.get::<$t>($i)?,)+))
+            }
+        }
+    )* };
+}
+tuples! {
+    1 A 0;
+    2 A 0 B 1;
+    3 A 0 B 1 C 2;
+    4 A 0 B 1 C 2 D 3;
+    5 A 0 B 1 C 2 D 3 E 4;
+    6 A 0 B 1 C 2 D 3 E 4 F 5;
+    7 A 0 B 1 C 2 D 3 E 4 F 5 G 6;
+    8 A 0 B 1 C 2 D 3 E 4 F 5 G 6 H 7;
+    9 A 0 B 1 C 2 D 3 E 4 F 5 G 6 H 7 I 8;
+    10 A 0 B 1 C 2 D 3 E 4 F 5 G 6 H 7 I 8 J 9;
+    11 A 0 B 1 C 2 D 3 E 4 F 5 G 6 H 7 I 8 J 9 K 10;
+    12 A 0 B 1 C 2 D 3 E 4 F 5 G 6 H 7 I 8 J 9 K 10 L 11;
 }
 
 impl FromValue for Value {
@@ -65,8 +123,13 @@ read! {
     DateTime: Value::Date(at) | Value::Timestamp(at) => Some(at);
     Interval: Value::Interval(interval) => Some(interval);
     Lob: Value::Lob(lob) => Some(lob);
+    Cursor: Value::Cursor(cursor) => Some(cursor);
     #[cfg(feature = "decimal")]
     rust_decimal::Decimal: Value::Number(number) => decimal(number);
+    #[cfg(feature = "uuid")]
+    uuid::Uuid: Value::Bytes(bytes) => uuid::Uuid::from_slice(&bytes).ok();
+    #[cfg(feature = "json")]
+    serde_json::Value: Value::String(text) => serde_json::from_str(&text).ok();
 }
 
 macro_rules! read_whole {
@@ -83,6 +146,22 @@ macro_rules! read_whole {
     )* };
 }
 read_whole!(i8 i16 i32 i64 i128 u8 u16 u32 u64);
+
+/// Its 16 bytes, for a `RAW(16)`.
+#[cfg(feature = "uuid")]
+impl From<uuid::Uuid> for Value {
+    fn from(value: uuid::Uuid) -> Self {
+        Value::Bytes(value.as_bytes().to_vec())
+    }
+}
+
+/// Its text, which the database accepts for a column of `JSON`, `VARCHAR2` or `CLOB`.
+#[cfg(feature = "json")]
+impl From<serde_json::Value> for Value {
+    fn from(value: serde_json::Value) -> Self {
+        Value::String(value.to_string())
+    }
+}
 
 #[cfg(feature = "decimal")]
 fn decimal(number: Number) -> Option<rust_decimal::Decimal> {

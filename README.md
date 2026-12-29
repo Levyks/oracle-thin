@@ -3,16 +3,16 @@
 An async driver for Oracle databases, written in Rust. It runs on tokio and needs none of Oracle's client libraries.
 
 ```rust,no_run
-use oracle_thin::{Connection, params};
+use oracle_thin::Connection;
 
 # async fn run() -> oracle_thin::Result<()> {
-let connection = Connection::connect("localhost:1521/FREEPDB1", "user", "password").await?;
+let connection = Connection::connect("oracle://user:password@localhost/FREEPDB1").await?;
 
 let insert = "INSERT INTO meters (id, name) VALUES (:1, :2)";
-connection.execute(insert, params![7, "north"]).await?;
+connection.execute(insert, (7, "north")).await?;
 connection.commit().await?;
 
-for row in connection.query("SELECT id, name FROM meters WHERE id > :1", params![5]).await? {
+for row in connection.query("SELECT id, name FROM meters WHERE id > :1", (5,)).await? {
     println!("{}: {}", row.get::<i64>("id")?, row.get::<Option<String>>("name")?.unwrap_or_default());
 }
 # Ok(())
@@ -71,11 +71,11 @@ These features add more types:
 What a statement returned:
 
 ```rust,no_run
-# use oracle_thin::{Connection, OracleType, Value, params};
+# use oracle_thin::{Connection, OracleType, Value};
 # async fn run(connection: Connection) -> oracle_thin::Result<()> {
 let sql = "INSERT INTO meters (name) VALUES (:1) RETURNING id INTO :2";
-let result = connection.execute(sql, params!["south", Value::Out(OracleType::Number, 22)]).await?;
-let id = result.outputs[0][0].as_i64();
+let result = connection.execute(sql, ("south", Value::out(OracleType::Number))).await?;
+let id: i64 = result.output(0)?;
 # Ok(())
 # }
 ```
@@ -83,10 +83,10 @@ let id = result.outputs[0][0].as_i64();
 Many rows at once:
 
 ```rust,no_run
-# use oracle_thin::{Connection, params};
+# use oracle_thin::Connection;
 # async fn run(connection: Connection) -> oracle_thin::Result<()> {
-let rows: Vec<_> = (0..1000).map(|id| params![id, format!("meter {id}")].to_vec()).collect();
-connection.execute_batch("INSERT INTO meters (id, name) VALUES (:1, :2)", &rows).await?;
+let rows = (0..1000).map(|id| (id, format!("meter {id}")));
+connection.execute_batch("INSERT INTO meters (id, name) VALUES (:1, :2)", rows).await?;
 connection.commit().await?;
 # Ok(())
 # }
@@ -102,7 +102,7 @@ use oracle_thin::{Config, Connection, TlsConfig};
 let config = Config::new("db.example.com", 2484, "ORDERS", "user", "password")
     .tls(TlsConfig::from_pem_file("ca.pem")?)
     .session("TIME_ZONE", "+00:00");
-let connection = Connection::connect_with_config(config).await?;
+let connection = Connection::connect_with(config).await?;
 # Ok(())
 # }
 ```

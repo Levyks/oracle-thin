@@ -1,5 +1,7 @@
 //! Messages for the server.
 
+use std::borrow::Cow;
+
 use crate::buffer::Output;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
@@ -53,7 +55,7 @@ pub struct Execute<'a> {
     pub parsed: &'a Parsed,
     /// The number the server gave it, or 0.
     pub cursor: u16,
-    pub rows: &'a [Vec<Value>],
+    pub rows: &'a [Cow<'a, [Value]>],
     /// How each of the parameters is declared, in the order of `rows`.
     pub declared: &'a [Declared],
     /// The server knows these declarations from last time.
@@ -217,9 +219,17 @@ fn declare(
 
 fn write_value(out: &mut Output, value: &Value, ty: OracleType) -> Result<()> {
     match value {
+        Value::InOut(value, _) => return write_value(out, value, ty),
+        Value::Cursor(_) => {
+            return Err(Error::Data("a cursor can't be sent back to the server".to_owned()));
+        }
         // It has two bytes elsewhere.
         Value::Null | Value::NullOf(_) | Value::Out(..) if ty == OracleType::Boolean => {
             out.raw(&[0xfd, 1]);
+        }
+        // One that isn't open has the number 0.
+        Value::Null | Value::NullOf(_) | Value::Out(..) if ty == OracleType::Cursor => {
+            out.raw(&[1, 0]);
         }
         Value::Null | Value::NullOf(_) | Value::Out(..) => out.u8(0),
         Value::String(text) => out.bytes(text.as_bytes()),

@@ -102,7 +102,7 @@ async fn parameters_of_another_type() {
 #[tokio::test]
 async fn results_side_by_side() {
     let config = config().statement_cache_size(1);
-    let connection = Connection::connect_with_config(config).await.unwrap();
+    let connection = Connection::connect_with(config).await.unwrap();
     // The second column is the same in many rows, so the server leaves it out.
     let sql = "SELECT LEVEL + :1, FLOOR(LEVEL / 1000) + :1 FROM dual CONNECT BY LEVEL <= 500";
     let numbers = |result: &QueryResult| -> Vec<_> {
@@ -163,7 +163,7 @@ async fn rows_that_nobody_waited_for() {
 async fn cursors_are_closed() {
     for size in [0, 1] {
         let config = config().statement_cache_size(size);
-        let connection = Connection::connect_with_config(config).await.unwrap();
+        let connection = Connection::connect_with(config).await.unwrap();
         let bad = Value::Date(DateTime {
             year: 2026,
             month: 13,
@@ -345,7 +345,7 @@ async fn what_blocks_fill() {
     assert!(matches!(&error, Err(Error::Data(e)) if e.contains("parameter 2")), "{error:?}");
     let connection = connect().await;
     let both = connection.execute("BEGIN :1 := :1 || 'x'; END;", &["in".into()]).await;
-    assert!(matches!(&both, Err(Error::Data(e)) if e.contains("IN OUT")), "{both:?}");
+    assert!(matches!(&both, Err(Error::Data(e)) if e.contains("Value::InOut")), "{both:?}");
     // Rows that a block returns without a place for them.
     let connection = connect().await;
     let block = "DECLARE c SYS_REFCURSOR; BEGIN OPEN c FOR SELECT 1 FROM dual;
@@ -391,8 +391,8 @@ async fn old_password() {
     let make = format!("CREATE USER {user} IDENTIFIED BY VALUES 'S:{hex}'");
     admin.execute(&make, &[]).await.unwrap();
     admin.execute(&format!("GRANT CREATE SESSION TO {user}"), &[]).await.unwrap();
-    let connected = Connection::connect_with_config(config().credentials(&user, password)).await;
-    let wrong = Connection::connect_with_config(config().credentials(&user, "wrong")).await;
+    let connected = Connection::connect_with(config().credentials(&user, password)).await;
+    let wrong = Connection::connect_with(config().credentials(&user, "wrong")).await;
     let works = match &connected {
         Ok(connection) => one(connection, "SELECT USER FROM dual").await.as_str() == Some(&user),
         Err(e) => panic_later(e),
