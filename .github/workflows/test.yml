@@ -1,0 +1,55 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: rustup toolchain install 1.90 --profile minimal
+      - run: cargo +1.90 check --all-features
+
+  server:
+    name: Oracle ${{ matrix.oracle }}, speaking as version ${{ matrix.speaks }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        oracle: [21, 23]
+        speaks: [19, 23]
+        include:
+          - { oracle: 21, image: "gvenzl/oracle-xe:21-slim-faststart", service: XEPDB1 }
+          - { oracle: 23, image: "gvenzl/oracle-free:23-slim-faststart", service: FREEPDB1 }
+          - { speaks: 19, field_version: 12 }
+          - { speaks: 23, field_version: 24 }
+    services:
+      oracle:
+        image: ${{ matrix.image }}
+        env:
+          ORACLE_PASSWORD: throwaway
+        ports: ["1521:1521"]
+        options: >-
+          --health-cmd healthcheck.sh --health-interval 10s --health-timeout 5s --health-retries 30
+    env:
+      ORACLE_THIN_URL: oracle://system:throwaway@127.0.0.1:1521/${{ matrix.service }}
+      ORACLE_THIN_FIELD_VERSION: ${{ matrix.field_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --all-features -- --test-threads=4

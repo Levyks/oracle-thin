@@ -1,0 +1,51 @@
+[package]
+name = "oracle-thin"
+description = "An async driver for Oracle databases in Rust, without Oracle's client libraries"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/Levyks/oracle-thin"
+keywords = ["oracle", "database", "driver", "async", "tns"]
+categories = ["database", "asynchronous"]
+include = ["src/**", "examples/**", "README.md", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[features]
+default = ["tls"]
+# Encrypted connections, which Oracle calls TCPS.
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
+# The dates and times of `chrono` as values.
+chrono = ["dep:chrono"]
+# `Decimal` of `rust_decimal` as a value.
+decimal = ["dep:rust_decimal"]
+
+[dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+chrono = { version = "0.4.31", optional = true, default-features = false, features = ["std"] }
+getrandom = "0.3"
+lru = { version = "0.18", default-features = false }
+md-5 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rust_decimal = { version = "1", optional = true, default-features = false, features = ["std"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+sha1 = "0.10"
+sha2 = "0.10"
+socket2 = "0.6"
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+webpki-roots = { version = "1", optional = true }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[package.metadata.docs.rs]
+all-features = true
