@@ -215,7 +215,8 @@ impl Execute<'_> {
             let mut ty = match column.oracle_type {
                 // Version 11 doesn't know this of a `LONG`.
                 OracleType::Clob if column.whole => Declared::new(OracleType::Varchar, MOST_LONG),
-                OracleType::Blob if column.whole => Declared::new(OracleType::LongRaw, MOST_LONG),
+                // As a `LONG RAW`, versions 19 and 21 sometimes send nothing of a value that is there.
+                OracleType::Blob if column.whole => Declared::new(OracleType::Raw, MOST_LONG),
                 ty => Declared::new(ty, column.size),
             };
             let lob = if ty.ty.is_lob() { column.size } else { 0 };
