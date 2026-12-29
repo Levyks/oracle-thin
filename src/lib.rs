@@ -59,7 +59,7 @@ mod value;
 mod wire;
 
 pub use config::{Config, ServiceMethod};
-pub use connection::{Connection, Cursor, QueryResult};
+pub use connection::{Connection, Cursor, Pipeline, PipelineError, QueryResult};
 pub use convert::{FromRow, FromValue};
 pub use date::{DateTime, Interval, YearMonth, Zone};
 pub use error::{Error, OracleError, Result};

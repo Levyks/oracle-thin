@@ -232,6 +232,8 @@ pub struct Output {
     pub data: Vec<u8>,
     /// See [`Input::small_chunks`].
     pub small_chunks: bool,
+    /// The place in a pipeline of the call that is written, or 0 outside of one.
+    pub token: u32,
 }
 
 impl Output {

@@ -30,6 +30,7 @@ pub mod message {
     pub const FLUSH_OUT_BINDS: u8 = 19;
     pub const BIT_VECTOR: u8 = 21;
     pub const SERVER_PIGGYBACK: u8 = 23;
+    pub const TOKEN: u8 = 33;
     pub const FAST_LOG_IN: u8 = 34;
 }
 
@@ -100,6 +101,8 @@ pub struct End {
 pub struct Reply {
     caps: Capabilities,
     asked: Asked,
+    /// The place in a pipeline of the call that this answers.
+    pub token: u32,
     /// Known from the last time the statement ran, or from this answer.
     pub columns: Arc<[ColumnInfo]>,
     /// The server was told to send some columns in another way than it describes them. This is
@@ -217,6 +220,7 @@ impl Reply {
         Reply {
             caps,
             asked,
+            token: 0,
             columns,
             described: None,
             runs_again: false,
@@ -239,6 +243,12 @@ impl Reply {
         }
     }
 
+    /// Whether the call didn't work, for which the end of a query doesn't count.
+    pub fn failed(&self) -> bool {
+        let is_end = |code| code == NO_MORE_ROWS && matches!(self.asked, Asked::Rows { .. });
+        self.end.error.as_ref().is_some_and(|e| !is_end(e.code))
+    }
+
     /// Reads one part. Returns whether it is the last.
     fn part(&mut self, kind: u8, input: &mut Input) -> Result<bool> {
         match kind {
@@ -254,6 +264,13 @@ impl Reply {
             message::FLUSH_OUT_BINDS => {
                 self.flushes = true;
                 return Ok(true);
+            }
+            message::TOKEN => {
+                let token = input.number()?;
+                if token != u64::from(self.token) {
+                    let message = format!("the answer to call {token} instead of {}", self.token);
+                    return Err(Error::Protocol(message));
+                }
             }
             message::PARAMETER => self.parameters(input)?,
             message::DESCRIBE_INFO => {

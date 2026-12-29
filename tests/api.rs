@@ -425,6 +425,138 @@ async fn how_much_of_a_list_worked() {
     .await;
 }
 
+/// The same on every server, although only new ones take them in one trip.
+#[tokio::test]
+async fn pipelines() {
+    let columns = "id NUMBER PRIMARY KEY, name VARCHAR2(4000), body CLOB";
+    with_table(connect().await, columns, async |connection, table| {
+        let other = connect().await;
+        let count = format!("SELECT COUNT(*) FROM {table}");
+        let saved = async || other.query_one(&count, ()).await.unwrap().get::<i64>(0).unwrap();
+        let insert = format!("INSERT INTO {table} (id, name, body) VALUES (:1, :2, :3)");
+        let select = format!("SELECT id, name, body FROM {table} WHERE id >= :1 ORDER BY id");
+        let returning =
+            format!("UPDATE {table} SET id = id + 1000 WHERE id = :id RETURNING id INTO :new");
+        let block = format!("BEGIN DELETE FROM {table} WHERE id = :1; :2 := SQL%ROWCOUNT; END;");
+        let quiet = format!("BEGIN UPDATE {table} SET name = 'n' WHERE id = :1; END;");
+        let out = || Value::out(OracleType::Number);
+        for round in 0..3_i64 {
+            let base = round * 10_000;
+            let mut pipeline = connection.pipeline();
+            assert!(pipeline.run().await.unwrap().is_empty());
+            pipeline
+                .add(&insert, (base, "first", "é"))
+                .add(&count, ())
+                .add_batch(&insert, (1..=300).map(|id| (base + id, format!("n{id}"), "body")))
+                .add(&select, (base,))
+                .add(&select, (base + 250,))
+                .add(&returning, params! { new: out(), id: base + 300 })
+                .add(&block, (base + 299, out()))
+                .add(&quiet, (base + 298,))
+                .add(&insert, (base + 5000, "last", None::<&str>));
+            let results = pipeline.run_and_commit().await.unwrap();
+            assert!(!connection.in_transaction());
+            let changed: Vec<_> = results.iter().map(|result| result.rows_affected).collect();
+            assert_eq!(changed[..6], [1, 0, 300, 0, 0, 1]);
+            assert_eq!(changed[8], 1);
+            assert_eq!(results[1].rows[0].get::<i64>(0).unwrap(), round * 301 + 1);
+            assert_eq!(results[5].output::<i64>(0).unwrap(), base + 1300);
+            assert_eq!(results[6].output::<i64>(0).unwrap(), 1);
+            assert_eq!(saved().await, (round + 1) * 301);
+            // Rows that are left can be read later, and are what they were when the query ran.
+            let mut results = results.into_iter().skip(3);
+            for from in [0, 250] {
+                let mut rows = results.next().unwrap().into_rows(&connection);
+                for id in from..=300 {
+                    let row = rows.next().await.unwrap().unwrap();
+                    assert_eq!(row.get::<i64>(0).unwrap(), base + id);
+                    let body = connection.read_lob(&row.get::<Lob>(2).unwrap()).await.unwrap();
+                    assert_eq!(body.as_str(), Some(if id == 0 { "é" } else { "body" }));
+                }
+                assert!(rows.next().await.unwrap().is_none());
+            }
+        }
+
+        // One that fails stops everything after it, and nothing is saved.
+        let before = saved().await;
+        for commits in [false, true] {
+            let mut pipeline = connection.pipeline();
+            pipeline
+                .add(&insert, (-1, "a", "b"))
+                .add("SELECT 1 FROM dual WHERE 1 = 0", ())
+                .add_batch(&insert, [(-2, "a", "b"), (-1, "a", "b"), (-3, "a", "b")])
+                .add(&insert, (-4, "a", "b"));
+            let ended =
+                if commits { pipeline.run_and_commit().await } else { pipeline.run().await };
+            let PipelineError { at, error, results } = ended.unwrap_err();
+            assert_eq!((at, error.code(), results.len()), (2, Some(1), 2));
+            let Error::Oracle(e) = error else { panic!("it is from the server") };
+            assert_eq!(e.worked, 1);
+            assert!(connection.in_transaction());
+            assert_eq!(saved().await, before);
+            let own = connection.query_one(&count, ()).await.unwrap().get::<i64>(0).unwrap();
+            assert_eq!(own, before + 2);
+            connection.rollback().await.unwrap();
+        }
+        // What can't be sent is found before that, and the ones before it still run.
+        let mut pipeline = connection.pipeline();
+        pipeline.add(&insert, (-1, "a", "b")).add(&insert, (-2,)).add(&insert, (-3, "a", "b"));
+        let error = pipeline.run().await.unwrap_err();
+        assert_eq!((error.at, error.results.len()), (1, 1));
+        assert!(error.to_string().starts_with("statement 2 of a pipeline: the statement has 3"));
+        let own = connection.query_one(&count, ()).await.unwrap().get::<i64>(0).unwrap();
+        assert_eq!(own, before + 1);
+        connection.rollback().await.unwrap();
+
+        // Many, long ones, and more statements than a server allows to be open.
+        let long = "x".repeat(3000);
+        let texts: Vec<_> = (0..700).map(|i| format!("SELECT {i}, :1 FROM dual")).collect();
+        let mut pipeline = connection.pipeline();
+        for (i, sql) in texts.iter().enumerate() {
+            pipeline.add(sql, (&long[..i * 4],));
+            pipeline.add(&insert, (-(i as i64) - 1, &long, "b"));
+        }
+        let results = pipeline.run().await.unwrap();
+        assert_eq!(results.len(), 1400);
+        for (i, result) in results.iter().step_by(2).enumerate() {
+            let (id, text) = result.rows[0].read::<(usize, Option<String>)>().unwrap();
+            assert_eq!((id, text.unwrap_or_default().len()), (i, i * 4));
+        }
+        connection.rollback().await.unwrap();
+
+        // Answers that are larger than what fits on the way.
+        let wide = "SELECT RPAD('x', 4000, 'y') FROM dual CONNECT BY LEVEL <= 100";
+        let mut pipeline = connection.pipeline();
+        for _ in 0..100 {
+            pipeline.add(wide, ());
+        }
+        let results = pipeline.run().await.unwrap();
+        assert!(results.iter().all(|result| result.rows.len() == 100));
+
+        // The table changes between two runs, so the columns are others.
+        let all = format!("SELECT * FROM {table} WHERE id = -1");
+        connection.execute(&insert, (-1, "5", "b")).await.unwrap();
+        for change in [
+            "",
+            "DROP COLUMN body",
+            "MODIFY name VARCHAR2(100)",
+            "ADD at DATE DEFAULT DATE '2026-01-02'",
+        ] {
+            if !change.is_empty() {
+                connection.execute(&format!("ALTER TABLE {table} {change}"), ()).await.unwrap();
+            }
+            for _ in 0..2 {
+                let mut pipeline = connection.pipeline();
+                pipeline.add("SELECT 1 FROM dual", ()).add(&all, ()).add("SELECT 2 FROM dual", ());
+                let results = pipeline.run().await.unwrap();
+                assert_eq!(results[1].rows[0].get::<&str>("name").unwrap(), "5", "{change}");
+                assert_eq!(results[2].rows[0].get::<i64>(0).unwrap(), 2);
+            }
+        }
+    })
+    .await;
+}
+
 /// The ways of `docs/old-servers.md`, which work everywhere.
 #[tokio::test]
 async fn sql_that_every_version_has() {

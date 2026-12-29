@@ -22,6 +22,10 @@ use crate::statement::{self, Parsed, StatementKind};
 use crate::value::{ColumnInfo, Declared, OracleType, Value, declare};
 use crate::wire::Wire;
 
+mod pipeline;
+
+pub use pipeline::{Pipeline, PipelineError};
+
 /// What a statement did.
 #[derive(Clone, Debug)]
 pub struct QueryResult {
@@ -259,6 +263,15 @@ struct Ahead {
     reply: Reply,
     /// Why they can't be read.
     failure: Option<Error>,
+}
+
+/// A statement whose answer has to be read.
+struct Sent {
+    reply: Reply,
+    /// How many lists of parameters it runs for.
+    lists: usize,
+    /// The number the server had given it before.
+    cursor: u16,
 }
 
 /// A statement that ran before.
@@ -503,14 +516,7 @@ impl Connection {
     }
 
     async fn batch(&self, sql: &str, rows: Vec<Given<'_>>, commits: bool) -> Result<QueryResult> {
-        if rows.is_empty() {
-            return Err(Error::Data("a batch needs at least one list of parameters".to_owned()));
-        }
-        if (rows.len() > 1 || commits) && StatementKind::of(sql) == StatementKind::Query {
-            let what =
-                if commits { "has nothing to commit" } else { "runs with one list of values" };
-            return Err(Error::Data(format!("a query {what}")));
-        }
+        check_lists(sql, rows.len(), commits)?;
         self.ready().await?.execute(sql, rows, commits).await
     }
 
@@ -754,22 +760,7 @@ impl Inner {
         rows: Vec<Given<'_>>,
         commits: bool,
     ) -> Result<QueryResult> {
-        let cached = self.statements.as_mut().and_then(|statements| statements.pop_entry(sql));
-        let (key, mut statement) = cached.unwrap_or_else(|| {
-            (
-                sql.into(),
-                Cached {
-                    parsed: statement::parse(sql),
-                    cursor: 0,
-                    declared: Vec::new(),
-                    columns: [].into(),
-                    described: None,
-                    run: Weak::new(),
-                    // A page of 100 rows, which is common, comes with the news that it was all.
-                    first_rows: self.first_rows.unwrap_or(128),
-                },
-            )
-        });
+        let (key, mut statement) = self.take(sql);
         let rows = rows.into_iter().map(|row| row.into_places(&statement.parsed));
         let rows = match rows.collect::<Result<Vec<_>>>() {
             Ok(rows) => rows,
@@ -778,10 +769,6 @@ impl Inner {
                 return Err(e);
             }
         };
-        if statement.run.strong_count() > 0 {
-            // Running it again would take away the rows that are left.
-            self.start_over(&mut statement);
-        }
         let fills = rows[0].iter().any(Value::is_filled);
         let block = statement.parsed.kind == StatementKind::PlSql;
         let result = if block && fills && rows.len() > 1 {
@@ -794,6 +781,29 @@ impl Inner {
         };
         self.keep(key, statement);
         result
+    }
+
+    /// Takes a statement from where it was kept, if it ran before.
+    fn take(&mut self, sql: &str) -> (Box<str>, Cached) {
+        let kept = self.statements.as_mut().and_then(|statements| statements.pop_entry(sql));
+        let (key, mut statement) = kept.unwrap_or_else(|| {
+            let statement = Cached {
+                parsed: statement::parse(sql),
+                cursor: 0,
+                declared: Vec::new(),
+                columns: [].into(),
+                described: None,
+                run: Weak::new(),
+                // A page of 100 rows, which is common, comes with the news that it was all.
+                first_rows: self.first_rows.unwrap_or(128),
+            };
+            (sql.into(), statement)
+        });
+        if statement.run.strong_count() > 0 {
+            // Running it again would take away the rows that are left.
+            self.start_over(&mut statement);
+        }
+        (key, statement)
     }
 
     /// Puts a statement where it is found the next time.
@@ -884,6 +894,33 @@ impl Inner {
         rows: &[Cow<'_, [Value]>],
         commits: bool,
     ) -> Result<QueryResult> {
+        let mut out = self.message();
+        let Sent { mut reply, lists, cursor } =
+            match self.write(&mut out, sql, statement, rows, commits) {
+                Ok(sent) => sent,
+                Err(e) => {
+                    // The server wasn't told about these.
+                    self.unused.append(&mut self.closing);
+                    return Err(e);
+                }
+            };
+        statement.cursor = 0;
+        self.running = cursor;
+        self.round(out, &mut reply).await?;
+        self.running = 0;
+        let more = self.ran(statement, &mut reply, cursor).map_err(|e| e.of_batch(lists))?;
+        self.finished(sql, statement, reply, more).await
+    }
+
+    /// Writes the message that runs a statement. If that isn't possible, nothing has changed.
+    fn write(
+        &mut self,
+        out: &mut Output,
+        sql: &str,
+        statement: &mut Cached,
+        rows: &[Cow<'_, [Value]>],
+        commits: bool,
+    ) -> Result<Sent> {
         let (params, kind) = (statement.parsed.params, statement.parsed.kind);
         if let Some(row) = rows.iter().find(|row| row.len() != params) {
             let has = row.len();
@@ -951,7 +988,6 @@ impl Inner {
             _ => Asked::Returned(places),
         };
 
-        let mut out = self.message();
         let sequence = self.sequence();
         let execute = Execute {
             sql,
@@ -964,34 +1000,44 @@ impl Inner {
             prefetch: statement.first_rows,
             commits,
         };
-        if let Err(e) = execute.write(&mut out, &self.caps, sequence) {
-            // The server wasn't told about these.
-            self.unused.append(&mut self.closing);
-            return Err(e);
-        }
+        execute.write(out, &self.caps, sequence)?;
         let mut reply = Reply::new(self.caps, asked, Arc::clone(&statement.columns));
+        reply.token = out.token;
         reply.runs_again = statement.cursor != 0;
         reply.described = statement.described.take().filter(|_| statement.cursor != 0);
-        let cursor = std::mem::take(&mut statement.cursor);
-        self.running = cursor;
-        self.round(out, &mut reply).await?;
-        self.running = 0;
-        let cursor = if reply.end.cursor == 0 { cursor } else { reply.end.cursor };
-        let more = self.check(&mut reply, cursor, query).map_err(|e| e.of_batch(rows.len()))?;
-
-        statement.cursor = cursor;
         statement.declared = declared;
+        Ok(Sent { reply, lists: rows.len(), cursor: statement.cursor })
+    }
+
+    /// Learns from the answer to a statement. Returns whether it is a query with more rows.
+    fn ran(&mut self, statement: &mut Cached, reply: &mut Reply, cursor: u16) -> Result<bool> {
+        let query = statement.parsed.kind == StatementKind::Query;
+        let cursor = if reply.end.cursor == 0 { cursor } else { reply.end.cursor };
+        let more = self.check(reply, cursor, query)?;
+        statement.cursor = cursor;
         statement.described = reply.described.take();
         if query {
             reply.end.rows = 0;
         }
+        Ok(more && query)
+    }
+
+    /// Does what is left to do after a statement ran.
+    async fn finished(
+        &mut self,
+        sql: &str,
+        statement: &mut Cached,
+        reply: Reply,
+        more: bool,
+    ) -> Result<QueryResult> {
+        let query = statement.parsed.kind == StatementKind::Query;
         if query
             && statement.described.is_none()
             && reply.columns.iter().any(|c| c.oracle_type.is_lob())
         {
             return self.define_lobs(sql, statement, &reply.columns).await;
         }
-        self.result(statement, reply, more && query).await
+        self.result(statement, reply, more).await
     }
 
     /// Makes the result of a statement that ran.
@@ -1267,6 +1313,18 @@ impl Inner {
         lob.size = size as u64;
         Ok(lob)
     }
+}
+
+/// Whether a statement can run for this many lists of parameters.
+fn check_lists(sql: &str, lists: usize, commits: bool) -> Result<()> {
+    if lists == 0 {
+        return Err(Error::Data("a batch needs at least one list of parameters".to_owned()));
+    }
+    if (lists > 1 || commits) && StatementKind::of(sql) == StatementKind::Query {
+        let what = if commits { "has nothing to commit" } else { "runs with one list of values" };
+        return Err(Error::Data(format!("a query {what}")));
+    }
+    Ok(())
 }
 
 /// Says how each LOB should come with its row. A server only sends rows with one after it was told.

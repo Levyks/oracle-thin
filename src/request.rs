@@ -25,6 +25,8 @@ pub mod function {
     pub const LOG_IN_START: u8 = 118;
     pub const LOG_IN: u8 = 115;
     pub const PING: u8 = 147;
+    pub const BEGIN_PIPELINE: u8 = 199;
+    pub const END_PIPELINE: u8 = 200;
 }
 
 /// Starts a call.
@@ -37,8 +39,20 @@ fn header(out: &mut Output, caps: &Capabilities, function: u8, sequence: u8) {
     out.u8(function);
     out.u8(sequence);
     if caps.pipelines() {
-        out.number(0u32);
+        out.number(out.token);
     }
+}
+
+/// Starts several calls whose answers are only read after the last one was sent. If one fails, the
+/// server skips the ones after it.
+pub fn begin_pipeline(out: &mut Output, caps: &Capabilities, sequence: u8) {
+    const STOPS_AFTER_ERROR: u8 = 2;
+    out.u8(message::PIGGYBACK);
+    header(out, caps, function::BEGIN_PIPELINE, sequence);
+    // Which errors to keep for later, which are none.
+    out.number(0u32);
+    out.u8(0);
+    out.u8(STOPS_AFTER_ERROR);
 }
 
 /// Goes in front of another call: the statements that nobody will run again.
@@ -147,12 +161,8 @@ impl Execute<'_> {
         for column in defines {
             let ty = match column.oracle_type {
                 // Version 11 doesn't know this of a `LONG`.
-                OracleType::Clob if column.whole => {
-                    Declared::new(OracleType::Varchar, MOST_LONG)
-                }
-                OracleType::Blob if column.whole => {
-                    Declared::new(OracleType::LongRaw, MOST_LONG)
-                }
+                OracleType::Clob if column.whole => Declared::new(OracleType::Varchar, MOST_LONG),
+                OracleType::Blob if column.whole => Declared::new(OracleType::LongRaw, MOST_LONG),
                 ty => Declared::new(ty, column.size),
             };
             let lob = if ty.ty.is_lob() { column.size } else { 0 };

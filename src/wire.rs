@@ -168,6 +168,11 @@ impl Wire {
 
     /// Sends a message in as many packets as it needs.
     pub async fn send(&mut self, message: &[u8]) -> Result<()> {
+        self.send_with(0, message).await
+    }
+
+    /// The same with something said about the message in its packets.
+    pub async fn send_with(&mut self, flags: u16, message: &[u8]) -> Result<()> {
         const FLAGS: usize = 2;
         let most = self.size - HEADER - FLAGS;
         /// Copies of large messages would need much memory. Larger pieces than this are slower on
@@ -182,7 +187,7 @@ impl Wire {
                 out.clear();
             }
             self.header(&mut out, packet::DATA, FLAGS + part.len());
-            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&flags.to_be_bytes());
             out.extend_from_slice(part);
         }
         self.stream.write_all(&out).await?;

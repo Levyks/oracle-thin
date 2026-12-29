@@ -86,7 +86,7 @@ impl Capabilities {
         self.field_version >= 17
     }
 
-    /// Every call has the number of a pipeline in it, which is 0 here.
+    /// Whether several calls can be sent at once, and each has its place among them in it.
     pub fn pipelines(&self) -> bool {
         self.field_version >= 18
     }
@@ -129,6 +129,8 @@ impl Capabilities {
             (39, 8),
             (40, 0x04 | 0x40),
             (42, 0x01 | 0x04),
+            // Tokens and pipelines.
+            (44, 0x02 | 0x04),
         ] {
             caps[place] = value;
         }
