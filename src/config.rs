@@ -74,7 +74,8 @@ impl Config {
             packet_size: 65_535,
             statement_cache_size: 20,
             inline_lobs: false,
-            first_rows: 100,
+            // A page of 100 rows, which is common, comes with the news that it was all.
+            first_rows: 128,
             session: Vec::new(),
             newest_field_version: u8::MAX,
             #[cfg(feature = "tls")]
@@ -115,7 +116,7 @@ impl Config {
         self
     }
 
-    /// How many rows of a query come together with its first answer. 100 unless set.
+    /// How many rows of a query come together with its first answer. 128 unless set.
     pub fn first_rows(mut self, rows: u32) -> Self {
         self.first_rows = rows.max(1);
         self

@@ -76,6 +76,9 @@ pub struct Packet {
     pub payload: Vec<u8>,
 }
 
+/// Servers send packets of 8 KB unless they are set up for more, and several can be read at once.
+const BUFFER: usize = 0x1_0000;
+
 pub struct Wire {
     stream: BufReader<Box<dyn Stream>>,
     /// The length in a packet's header has four bytes instead of two.
@@ -84,6 +87,8 @@ pub struct Wire {
     size: usize,
     /// What arrived of the next packet. It stays here if nobody waits for the rest any more.
     partial: Vec<u8>,
+    /// The packet in `partial` is one that was used already.
+    used: bool,
     /// This side said that it forgets the rest, and the server hasn't yet.
     resetting: bool,
 }
@@ -91,10 +96,11 @@ pub struct Wire {
 impl Wire {
     pub fn new(stream: Box<dyn Stream>) -> Self {
         Wire {
-            stream: BufReader::new(stream),
+            stream: BufReader::with_capacity(BUFFER, stream),
             long_lengths: false,
             size: 8192,
             partial: Vec::new(),
+            used: false,
             resetting: false,
         }
     }
@@ -154,9 +160,17 @@ impl Wire {
     pub async fn send(&mut self, message: &[u8]) -> Result<()> {
         const FLAGS: usize = 2;
         let most = self.size - HEADER - FLAGS;
+        /// Copies of large messages would need much memory. Larger pieces than this are slower on
+        /// Windows.
+        const AT_ONCE: usize = 0x1_0000;
         let packets = message.len().div_ceil(most);
-        let mut out = Vec::with_capacity(message.len() + packets * (HEADER + FLAGS));
+        let whole = message.len() + packets * (HEADER + FLAGS);
+        let mut out = Vec::with_capacity(whole.min(AT_ONCE.max(self.size)));
         for part in message.chunks(most) {
+            if !out.is_empty() && out.len() + HEADER + FLAGS + part.len() > out.capacity() {
+                self.stream.write_all(&out).await?;
+                out.clear();
+            }
             self.header(&mut out, packet::DATA, FLAGS + part.len());
             out.extend_from_slice(&[0, 0]);
             out.extend_from_slice(part);
@@ -166,6 +180,15 @@ impl Wire {
     }
 
     pub async fn receive_packet(&mut self) -> Result<Packet> {
+        let (kind, flags) = self.next_packet().await?;
+        Ok(Packet { kind, flags, payload: self.partial[HEADER..].to_vec() })
+    }
+
+    /// Reads a packet, which is in `partial` then. Returns its type and flags.
+    async fn next_packet(&mut self) -> Result<(u8, u8)> {
+        if std::mem::take(&mut self.used) {
+            self.partial.clear();
+        }
         self.fill(HEADER).await?;
         let [a, b, c, d, kind, flags, ..] = self.partial[..] else { return Err(Error::Closed) };
         let length = if self.long_lengths {
@@ -177,9 +200,8 @@ impl Wire {
             return Err(Error::Protocol(format!("a packet of {length} bytes")));
         }
         self.fill(length).await?;
-        let payload = self.partial.split_off(HEADER);
-        self.partial.clear();
-        Ok(Packet { kind, flags, payload })
+        self.used = true;
+        Ok((kind, flags))
     }
 
     /// Reads until this much of a packet is there.
@@ -195,13 +217,14 @@ impl Wire {
         Ok(())
     }
 
-    /// Reads one whole response.
-    pub async fn receive(&mut self, response: &mut impl Response) -> Result<()> {
+    /// Reads one whole response. Returns how many bytes it had.
+    pub async fn receive(&mut self, response: &mut impl Response) -> Result<usize> {
         let mut input = Input::default();
+        let mut size = 0;
         loop {
-            let Packet { mut kind, mut payload, .. } = self.receive_packet().await?;
+            let (mut kind, _) = self.next_packet().await?;
             if kind == packet::MARKER {
-                payload = self.reset().await?;
+                self.reset().await?;
                 kind = packet::DATA;
                 input = Input::default();
                 response.restart();
@@ -212,12 +235,13 @@ impl Wire {
                 packet::CONTROL => continue,
                 other => return Err(Error::Protocol(format!("a packet of type {other}"))),
             }
-            let (flags, data) = payload
+            let (flags, data) = self.partial[HEADER..]
                 .split_at_checked(2)
                 .ok_or_else(|| Error::Protocol("a packet without flags".to_owned()))?;
             if data.is_empty() && flags[1] & END_OF_FILE as u8 != 0 {
                 return Err(Error::Closed);
             }
+            size += data.len();
             input.extend(data);
             match response.read(&mut input) {
                 Err(Error::Incomplete) => input.back(),
@@ -225,7 +249,7 @@ impl Wire {
                     let message = format!("{} bytes after the end", input.left());
                     return Err(Error::Protocol(message));
                 }
-                result => return result,
+                result => return result.map(|()| size),
             }
         }
     }
@@ -266,9 +290,9 @@ impl Wire {
         }
     }
 
-    /// After a marker, both sides say that they forget the rest. Returns the first packet of
-    /// what the server has to say instead.
-    async fn reset(&mut self) -> Result<Vec<u8>> {
+    /// After a marker, both sides say that they forget the rest. Then the first packet of what the
+    /// server has to say instead is in `partial`.
+    async fn reset(&mut self) -> Result<()> {
         loop {
             self.send_reset().await?;
             while self.resetting {
@@ -276,13 +300,13 @@ impl Wire {
                 self.resetting = kind != packet::MARKER || !Marker::Reset.is_in(&payload);
             }
             loop {
-                let Packet { kind, payload, .. } = self.receive_packet().await?;
+                let (kind, _) = self.next_packet().await?;
                 if kind == packet::DATA {
-                    return Ok(payload);
+                    return Ok(());
                 }
                 // Another row of a batch went wrong, and this has to be answered too. Some
                 // servers send the other marker several times, which means nothing.
-                if kind == packet::MARKER && Marker::Break.is_in(&payload) {
+                if kind == packet::MARKER && Marker::Break.is_in(&self.partial[HEADER..]) {
                     break;
                 }
             }

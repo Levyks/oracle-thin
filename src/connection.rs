@@ -38,6 +38,8 @@ pub struct QueryResult {
     pub compilation_errors: bool,
     /// The rest of the rows.
     rest: Option<Rest>,
+    /// How many bytes the answer had.
+    pub(crate) size: usize,
 }
 
 /// Where the rows of a query go on.
@@ -124,6 +126,7 @@ impl QueryResult {
             rows_affected: reply.end.rows,
             outputs: reply.outputs,
             compilation_errors: reply.end.compilation_errors,
+            size: reply.size,
         }
     }
 }
@@ -138,6 +141,7 @@ impl QueryResult {
             has_more_rows: true,
             outputs: Vec::new(),
             compilation_errors: false,
+            size: 0,
             rest: Some(Rest { run, given: 0, last: None }),
         }
     }
@@ -367,11 +371,21 @@ impl Connection {
         Rows::new(self, QueryResult::of(cursor))
     }
 
-    /// Runs any statement. For a query, the result has the first 100 rows, or as many as
+    /// Runs any statement. For a query, the result has the first 128 rows, or as many as
     /// [`Config::first_rows`] says, and [`fetch_more`](Self::fetch_more) gets the others.
     pub async fn execute<'a>(&self, sql: &str, params: impl Params<'a>) -> Result<QueryResult> {
         let params = params.given();
-        self.ready().await?.execute(sql, vec![params]).await
+        self.ready().await?.execute(sql, vec![params], false).await
+    }
+
+    /// Runs a statement and commits, in one trip to the server instead of two. If it fails,
+    /// nothing is committed, and what the transaction did before stays open. Not for queries.
+    pub async fn execute_and_commit<'a>(
+        &self,
+        sql: &str,
+        params: impl Params<'a>,
+    ) -> Result<QueryResult> {
+        self.batch(sql, vec![params.given()], true).await
     }
 
     /// Runs a statement once for each list of parameters, in one trip to the server, or in one
@@ -390,14 +404,29 @@ impl Connection {
         sql: &str,
         rows: impl IntoIterator<Item = impl Params<'a>>,
     ) -> Result<QueryResult> {
-        let rows: Vec<_> = rows.into_iter().map(Params::given).collect();
+        self.batch(sql, rows.into_iter().map(Params::given).collect(), false).await
+    }
+
+    /// The same as [`execute_batch`](Self::execute_batch), and commits in the same trip if every
+    /// row worked.
+    pub async fn execute_batch_and_commit<'a>(
+        &self,
+        sql: &str,
+        rows: impl IntoIterator<Item = impl Params<'a>>,
+    ) -> Result<QueryResult> {
+        self.batch(sql, rows.into_iter().map(Params::given).collect(), true).await
+    }
+
+    async fn batch(&self, sql: &str, rows: Vec<Given<'_>>, commits: bool) -> Result<QueryResult> {
         if rows.is_empty() {
             return Err(Error::Data("a batch needs at least one list of parameters".to_owned()));
         }
-        if rows.len() > 1 && StatementKind::of(sql) == StatementKind::Query {
-            return Err(Error::Data("a query runs with one list of parameters".to_owned()));
+        if (rows.len() > 1 || commits) && StatementKind::of(sql) == StatementKind::Query {
+            let what =
+                if commits { "has nothing to commit" } else { "runs with one list of values" };
+            return Err(Error::Data(format!("a query {what}")));
         }
-        self.ready().await?.execute(sql, rows).await
+        self.ready().await?.execute(sql, rows, commits).await
     }
 
     /// The next rows of a query, for the latest result of it. They are the ones after that,
@@ -546,7 +575,7 @@ impl Inner {
         self.state = State::Sending;
         self.wire.send(&message.0).await?;
         self.state = State::Waiting;
-        self.wire.receive(reply).await?;
+        reply.size = self.wire.receive(reply).await?;
         while std::mem::take(&mut reply.flushes) {
             self.state = State::Sending;
             self.wire.send(&[message::FLUSH_OUT_BINDS]).await?;
@@ -576,21 +605,31 @@ impl Inner {
         reply.end.error.map_or(Ok(()), |e| Err(Error::Oracle(e)))
     }
 
-    async fn execute(&mut self, sql: &str, rows: Vec<Given<'_>>) -> Result<QueryResult> {
-        let cached = self.statements.as_mut().and_then(|statements| statements.pop(sql));
-        let mut statement = cached.unwrap_or_else(|| Cached {
-            parsed: statement::parse(sql),
-            cursor: 0,
-            declared: Vec::new(),
-            columns: [].into(),
-            described: None,
-            run: Weak::new(),
+    async fn execute(
+        &mut self,
+        sql: &str,
+        rows: Vec<Given<'_>>,
+        commits: bool,
+    ) -> Result<QueryResult> {
+        let cached = self.statements.as_mut().and_then(|statements| statements.pop_entry(sql));
+        let (key, mut statement) = cached.unwrap_or_else(|| {
+            (
+                sql.into(),
+                Cached {
+                    parsed: statement::parse(sql),
+                    cursor: 0,
+                    declared: Vec::new(),
+                    columns: [].into(),
+                    described: None,
+                    run: Weak::new(),
+                },
+            )
         });
         let rows = rows.into_iter().map(|row| row.into_places(&statement.parsed));
         let rows = match rows.collect::<Result<Vec<_>>>() {
             Ok(rows) => rows,
             Err(e) => {
-                self.keep(sql, statement);
+                self.keep(key, statement);
                 return Err(e);
             }
         };
@@ -601,20 +640,23 @@ impl Inner {
         let fills = rows[0].iter().any(Value::is_filled);
         let block = statement.parsed.kind == StatementKind::PlSql;
         let result = if block && fills && rows.len() > 1 {
-            self.one_by_one(sql, &mut statement, &rows).await
+            match self.one_by_one(sql, &mut statement, &rows).await {
+                Ok(result) if commits => self.simple(function::COMMIT).await.map(|()| result),
+                result => result,
+            }
         } else {
-            self.run(sql, &mut statement, &rows).await
+            self.run(sql, &mut statement, &rows, commits).await
         };
-        self.keep(sql, statement);
+        self.keep(key, statement);
         result
     }
 
     /// Puts a statement where it is found the next time.
-    fn keep(&mut self, sql: &str, statement: Cached) {
+    fn keep(&mut self, sql: Box<str>, statement: Cached) {
         let keeps = statement.cursor != 0 && statement.parsed.kind != StatementKind::Ddl;
         match &mut self.statements {
             Some(statements) if keeps => {
-                if let Some((_, old)) = statements.push(sql.into(), statement) {
+                if let Some((_, old)) = statements.push(sql, statement) {
                     self.retire(old.cursor, old.run);
                 }
             }
@@ -636,9 +678,9 @@ impl Inner {
         statement: &mut Cached,
         rows: &[Cow<'_, [Value]>],
     ) -> Result<QueryResult> {
-        let mut all = self.run(sql, statement, &rows[..1]).await?;
+        let mut all = self.run(sql, statement, &rows[..1], false).await?;
         for (worked, row) in rows.iter().enumerate().skip(1) {
-            let next = self.run(sql, statement, std::slice::from_ref(row)).await;
+            let next = self.run(sql, statement, std::slice::from_ref(row), false).await;
             let next = next.map_err(|e| match e {
                 Error::Oracle(e) => {
                     Error::Oracle(OracleError { worked, rows_affected: all.rows_affected, ..e })
@@ -658,10 +700,11 @@ impl Inner {
         sql: &str,
         statement: &mut Cached,
         rows: &[Cow<'_, [Value]>],
+        commits: bool,
     ) -> Result<QueryResult> {
         let query = statement.parsed.kind == StatementKind::Query;
         let ran_before = statement.cursor != 0;
-        let result = self.run_once(sql, statement, rows).await;
+        let result = self.run_once(sql, statement, rows, commits).await;
         let changed = match &result {
             Err(Error::Outdated) => true,
             // The columns aren't the ones that were declared last time.
@@ -673,8 +716,9 @@ impl Inner {
                     return result;
                 }
                 // The statement did its work, but nobody knows what that was.
+                let saved = if commits { "it may have been committed" } else { "nothing is saved" };
                 return Err(Error::Data(format!(
-                    "{problem}. The connection is closed, so nothing of its transaction is saved"
+                    "{problem}. The connection is closed, and {saved}"
                 )));
             }
             _ => false,
@@ -685,7 +729,7 @@ impl Inner {
         // Nothing was read yet, so it can start over.
         self.recover().await?;
         self.start_over(statement);
-        self.run_once(sql, statement, rows).await
+        self.run_once(sql, statement, rows, commits).await
     }
 
     async fn run_once(
@@ -693,6 +737,7 @@ impl Inner {
         sql: &str,
         statement: &mut Cached,
         rows: &[Cow<'_, [Value]>],
+        commits: bool,
     ) -> Result<QueryResult> {
         let (params, kind) = (statement.parsed.params, statement.parsed.kind);
         if let Some(row) = rows.iter().find(|row| row.len() != params) {
@@ -759,6 +804,7 @@ impl Inner {
             known,
             define: None,
             prefetch: self.first_rows,
+            commits,
         };
         if let Err(e) = execute.write(&mut out, &self.caps, sequence) {
             // The server wasn't told about these.
@@ -859,7 +905,7 @@ impl Inner {
             return Ok(zone);
         }
         let result =
-            Box::pin(self.execute("SELECT DBTIMEZONE FROM dual", vec![().given()])).await?;
+            Box::pin(self.execute("SELECT DBTIMEZONE FROM dual", vec![().given()], false)).await?;
         let name = result.rows.first().and_then(|row| row[0].as_str()).unwrap_or_default();
         let zone = date::offset(name).ok_or_else(|| {
             Error::Data(format!(
@@ -920,6 +966,7 @@ impl Inner {
             known: false,
             define: Some(&columns),
             prefetch: self.first_rows,
+            commits: false,
         };
         execute.write(&mut out, &self.caps, sequence)?;
         let mut reply = Reply::new(self.caps, Asked::Rows { most: self.first_rows }, columns);
@@ -957,6 +1004,7 @@ impl Inner {
                 known: false,
                 define: Some(&run.columns),
                 prefetch: most,
+                commits: false,
             };
             execute.write(&mut out, &self.caps, sequence)?;
         } else {

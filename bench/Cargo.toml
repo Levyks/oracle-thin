@@ -1,0 +1,17 @@
+[package]
+name = "oracle-thin-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Apart from the driver, so that nobody who builds it needs `oracle-rs`.
+[workspace]
+
+[dependencies]
+cpu-time = "1"
+oracle-rs = "=0.1.7"
+oracle-thin = { path = ".." }
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[profile.release]
+debug = "line-tables-only"

@@ -330,6 +330,16 @@ pub struct ColumnInfo {
     pub(crate) national: bool,
 }
 
+impl ColumnInfo {
+    /// Whether its values arrive as a length and that many bytes, and nothing else.
+    pub(crate) fn is_plain(&self) -> bool {
+        use OracleType::*;
+        let ty = self.oracle_type;
+        self.size > 0
+            && !matches!(ty, Long | LongRaw | Rowid | Clob | Blob | Json | OracleType::Cursor)
+    }
+}
+
 /// One row of a result.
 #[derive(Clone, Debug)]
 pub struct Row {

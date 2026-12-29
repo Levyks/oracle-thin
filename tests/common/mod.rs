@@ -11,7 +11,7 @@ use oracle_thin::*;
 pub fn config() -> Config {
     let url = std::env::var("ORACLE_THIN_URL").expect("ORACLE_THIN_URL");
     let config: Config = url.parse().unwrap();
-    let config = config.session("TIME_ZONE", "+00:00");
+    let config = config.session("TIME_ZONE", "+00:00").first_rows(100);
     match std::env::var("ORACLE_THIN_FIELD_VERSION") {
         Ok(version) => config.newest_field_version(version.parse().unwrap()),
         Err(_) => config,

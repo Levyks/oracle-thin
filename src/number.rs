@@ -83,6 +83,13 @@ impl Number {
             return Some(0);
         }
         let places = usize::try_from(parts.exponent + 1).ok()?;
+        if places <= 9 && parts.pairs.len() <= places {
+            // It fits in 64 bits, which are quicker.
+            let sum =
+                (0..parts.pairs.len()).fold(0_i64, |sum, i| sum * 100 + i64::from(parts.pair(i)));
+            let sum = sum * 100_i64.pow((places - parts.pairs.len()) as u32);
+            return Some(i128::from(if parts.negative { -sum } else { sum }));
+        }
         if parts.pairs.len() > places || places > 19 {
             return None;
         }
@@ -93,7 +100,57 @@ impl Number {
 
     /// The nearest number of this type.
     pub fn to_f64(&self) -> f64 {
+        /// The powers of 10 that a `f64` has exactly.
+        const POWERS: [f64; 23] = [
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+            1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+        ];
+        let parts = self.parts();
+        let count = parts.pairs.len();
+        // With up to 15 digits and such a power, both are exact, so only one step rounds.
+        let power = 2 * (parts.exponent + 1 - count as i32);
+        if let Some(scale) = POWERS.get(power.unsigned_abs() as usize)
+            && count <= 8
+        {
+            let digits = (0..count).fold(0_u64, |sum, i| sum * 100 + u64::from(parts.pair(i)));
+            if digits < 1 << 53 {
+                let digits = digits as f64;
+                let number = if power < 0 { digits / scale } else { digits * scale };
+                return if parts.negative { -number } else { number };
+            }
+        }
         self.to_string().parse().expect("it is written like a number")
+    }
+
+    fn whole(negative: bool, size: u64) -> Self {
+        // The pairs of digits, from the last to the first, without the zeros at the end.
+        let (mut pairs, mut count, mut zeros) = ([0; 10], 0, 0);
+        let mut rest = size;
+        while rest > 0 {
+            let pair = (rest % 100) as u8;
+            rest /= 100;
+            if count == 0 && pair == 0 {
+                zeros += 1;
+            } else {
+                pairs[count] = pair;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Self::build(&[Self::ZERO]);
+        }
+        let exponent = 192 + (count + zeros) as u8;
+        let mut bytes = [0; Self::MOST];
+        bytes[0] = if negative { !exponent } else { exponent };
+        for (byte, pair) in bytes[1..].iter_mut().zip(pairs[..count].iter().rev()) {
+            *byte = if negative { 101 - pair } else { pair + 1 };
+        }
+        let mut length = 1 + count;
+        if negative {
+            bytes[length] = Self::END;
+            length += 1;
+        }
+        Number { bytes, length: length as u8 }
     }
 
     /// `digits` has one digit in each byte, and the first belongs to `10^(point - 1)`.
@@ -115,15 +172,18 @@ impl Number {
         if pairs > 20 {
             return None;
         }
-        let mut bytes = vec![if negative { !exponent } else { exponent }];
-        bytes.extend((0..pairs).map(|i| {
+        let mut bytes = [0; Self::MOST];
+        bytes[0] = if negative { !exponent } else { exponent };
+        for (i, byte) in bytes[1..=pairs].iter_mut().enumerate() {
             let pair = digit(2 * i) * 10 + digit(2 * i + 1);
-            if negative { 101 - pair } else { pair + 1 }
-        }));
-        if negative && pairs < 20 {
-            bytes.push(Self::END);
+            *byte = if negative { 101 - pair } else { pair + 1 };
         }
-        Some(Self::build(&bytes))
+        let mut length = 1 + pairs;
+        if negative && pairs < 20 {
+            bytes[length] = Self::END;
+            length += 1;
+        }
+        Some(Number { bytes, length: length as u8 })
     }
 }
 
@@ -131,17 +191,10 @@ macro_rules! whole {
     ($($t:ty)*) => { $(
         impl From<$t> for Number {
             fn from(value: $t) -> Self {
-                let mut rest = i128::from(value).unsigned_abs();
-                let mut digits = [0; 39];
-                let mut first = digits.len();
-                while rest > 0 {
-                    first -= 1;
-                    digits[first] = (rest % 10) as u8;
-                    rest /= 10;
-                }
-                let digits = &digits[first..];
-                Number::from_digits(i128::from(value) < 0, digits, digits.len() as i32)
-                    .expect("40 digits are enough")
+                #[allow(unused_comparisons, reason = "some of the types have no sign")]
+                let negative = value < 0;
+                let size = if negative { (value as u64).wrapping_neg() } else { value as u64 };
+                Number::whole(negative, size)
             }
         }
     )* };
@@ -281,6 +334,29 @@ mod tests {
         }
         assert_eq!(Number::from(u64::MAX).to_i128(), Some(u64::MAX.into()));
         assert_eq!("0.5".parse::<Number>().unwrap().to_i64(), None);
+    }
+
+    /// The quick ways give the same as the ones through text.
+    #[test]
+    fn quick_ways() {
+        let mut state = 7_u64;
+        let mut random = || {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            state ^ (state >> 32)
+        };
+        for i in 0..200_000_u64 {
+            let whole = (random() >> (i % 64)) as i64 * if i % 2 == 0 { 1 } else { -1 };
+            let whole = if i % 5 == 0 { whole / 10_000 * 10_000 } else { whole };
+            let number = Number::from(whole);
+            assert_eq!(number, whole.to_string().parse().unwrap(), "{whole}");
+            assert_eq!(number.to_i64(), Some(whole));
+            let text = format!("{}e{}", whole, (random() % 60) as i32 - 30);
+            let number: Number = text.parse().unwrap();
+            assert_eq!(number.to_f64(), number.to_string().parse::<f64>().unwrap(), "{text}");
+        }
+        for number in [0, u64::MAX, 100, 1_000_000_000_000_000_000] {
+            assert_eq!(Number::from(number), number.to_string().parse().unwrap());
+        }
     }
 
     #[test]

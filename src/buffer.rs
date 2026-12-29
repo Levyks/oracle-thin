@@ -108,6 +108,26 @@ impl Input {
         })
     }
 
+    /// A value that is short and here as a whole, `Some(None)` if it is NULL. Otherwise nothing
+    /// was read.
+    pub fn short(&mut self) -> Option<Option<&[u8]>> {
+        let rest = &self.data[self.at..];
+        let length = *rest.first()?;
+        match length {
+            0 | NULL => {
+                self.at += 1;
+                Some(None)
+            }
+            1..=253 => {
+                let end = 1 + usize::from(length);
+                let value = rest.get(1..end)?;
+                self.at += end;
+                Some(Some(value))
+            }
+            CHUNKED => None,
+        }
+    }
+
     /// A value with its length in front.
     pub fn bytes(&mut self) -> Result<Option<Vec<u8>>> {
         match self.length()? {

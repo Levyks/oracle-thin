@@ -478,3 +478,45 @@ fn hostile_json() {
         assert!(!matches!(oson::to_text(&random.bytes(60)), Err(Error::Incomplete)));
     }
 }
+
+/// Only for finding out where time goes: `ORACLE_THIN_URL=... cargo test --release --lib speed --
+/// --ignored --nocapture`, after the tables of `bench` were made.
+#[tokio::test]
+#[ignore = "it measures"]
+async fn speed() {
+    let config: Config = std::env::var("ORACLE_THIN_URL").unwrap().parse().unwrap();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let port = proxy(format!("{}:{}", config.host, config.port), Arc::clone(&answers)).await;
+    let near = Config { host: "127.0.0.1".to_owned(), port, ..config };
+    let connection = Connection::connect_with(near.first_rows(1000)).await.unwrap();
+    let caps = caps("21");
+    for (name, sql) in [
+        ("mixed", "SELECT id, name, price, at, note FROM thin_bench WHERE id <= 5000"),
+        ("numbers", "SELECT id, price, id * 7, price / 3, MOD(id, 10) FROM thin_bench"),
+        ("texts", "SELECT name, note, name || '!', RPAD(name, 200, 'é') FROM thin_bench"),
+    ] {
+        answers.lock().unwrap().clear();
+        let result = connection.execute(sql, ()).await.unwrap();
+        let data = answers.lock().unwrap().concat();
+        let start = || Reply::new(caps, Asked::Rows { most: 1000 }, [].into());
+        let (mut reading, mut dropping) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..300 {
+            let begin = std::time::Instant::now();
+            let mut reply = start();
+            let mut input = Input::new(data.clone());
+            reply.read(&mut input).unwrap();
+            reading = reading.min(begin.elapsed());
+            assert_eq!(reply.rows.len(), result.rows.len());
+            let begin = std::time::Instant::now();
+            drop(reply);
+            dropping = dropping.min(begin.elapsed());
+        }
+        let (rows, columns) = (result.rows.len() as u128, result.columns.len());
+        println!(
+            "{name}: {} bytes a row in {columns} columns, {} ns to read and {} ns to drop",
+            data.len() as u128 / rows,
+            reading.as_nanos() / rows,
+            dropping.as_nanos() / rows
+        );
+    }
+}

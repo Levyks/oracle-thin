@@ -112,6 +112,8 @@ pub struct Reply {
     pub lob_data: Vec<u8>,
     pub locator: Vec<u8>,
     pub end: End,
+    /// How many bytes it had.
+    pub size: usize,
     /// The server waits for a sign before it goes on.
     pub flushes: bool,
     /// The columns whose value isn't the same as in the row before, a bit for each.
@@ -185,6 +187,7 @@ impl Reply {
             lob_data: Vec::new(),
             locator: Vec::new(),
             end: End::default(),
+            size: 0,
             flushes: false,
             changed: None,
             row: None,
@@ -342,6 +345,9 @@ impl Reply {
     /// Goes on with the row that is arriving.
     fn row(&mut self, input: &mut Input) -> Result<()> {
         let mut row = self.row.take().unwrap_or_default();
+        if row.values.capacity() == 0 {
+            row.values.reserve_exact(self.columns.len());
+        }
         let result = match self.asked {
             Asked::Returned(_) | Asked::Filled { .. } => self.output_values(&mut row, input),
             _ => self.column_values(&mut row, input),
@@ -363,6 +369,19 @@ impl Reply {
             let bit =
                 |bits: &Vec<u8>| bits.get(index / 8).is_none_or(|b| b >> (index % 8) & 1 == 1);
             let value = if self.changed.as_ref().is_none_or(bit) {
+                // This is what nearly all values are like.
+                if row.value.is_none()
+                    && self.long.is_none()
+                    && column.is_plain()
+                    && let Some(value) = input.short()
+                {
+                    row.values.push(match value {
+                        Some(bytes) => decode(column, bytes, &self.caps)?,
+                        None => Value::Null,
+                    });
+                    input.mark();
+                    continue;
+                }
                 if row.value.is_none() {
                     row.value = Some(self.value(column, true, input)?);
                     input.mark();
@@ -450,8 +469,20 @@ impl Reply {
         if ty == Rowid && fetches {
             return rowid(input);
         }
-        let bytes = self.long_bytes(input)?;
-        match bytes {
+        if self.long.is_none() {
+            match input.length()? {
+                None => return Ok(Value::Null),
+                // Most values are short, and need no copy of their own to be read.
+                Some(Length::Bytes(length)) => {
+                    return decode(column, input.take(length)?, &self.caps);
+                }
+                Some(Length::Chunked) => {
+                    self.long = Some(Vec::new());
+                    input.mark();
+                }
+            }
+        }
+        match self.chunks(input)? {
             None => Ok(Value::Null),
             // Taken as it is, as it may be large.
             Some(bytes) if matches!(ty, Raw | LongRaw) => Ok(Value::Bytes(bytes)),

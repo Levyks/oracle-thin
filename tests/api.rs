@@ -216,6 +216,45 @@ async fn cursors() {
 }
 
 #[tokio::test]
+async fn commits_at_once() {
+    with_table(connect().await, "id NUMBER PRIMARY KEY", async |connection, table| {
+        let other = connect().await;
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let count = async || other.query_one(&sql, ()).await.unwrap().get::<i64>(0).unwrap();
+        let insert = format!("INSERT INTO {table} VALUES (:1)");
+        connection.execute(&insert, (0,)).await.unwrap();
+        assert_eq!(count().await, 0);
+        // The first time it is parsed, and afterwards it runs again in another way.
+        for i in 1..5 {
+            connection.execute_and_commit(&insert, (i,)).await.unwrap();
+            assert!(!connection.in_transaction());
+            assert_eq!(count().await, i + 1);
+        }
+        connection.execute(&insert, (5,)).await.unwrap();
+        assert!(connection.in_transaction());
+        // What fails commits nothing, neither what was there before nor what worked.
+        let error = connection.execute_and_commit(&insert, (1,)).await.unwrap_err();
+        assert_eq!(error.code(), Some(1));
+        let rows = [(6,), (7,), (1,), (8,)];
+        let Err(Error::Oracle(e)) = connection.execute_batch_and_commit(&insert, rows).await else {
+            panic!("the third is there already");
+        };
+        assert_eq!(e.worked, 2);
+        assert_eq!(count().await, 5);
+        assert!(connection.in_transaction());
+        connection.execute_batch_and_commit(&insert, [(9,), (10,)]).await.unwrap();
+        assert_eq!(count().await, 10);
+        let block = format!("BEGIN DELETE FROM {table} WHERE id = :1; :2 := SQL%ROWCOUNT; END;");
+        let rows = [9, 10].map(|id| (id, Value::out(OracleType::Number)));
+        let result = connection.execute_batch_and_commit(&block, rows).await.unwrap();
+        assert_eq!(result.returned::<i64>(0).unwrap(), [1, 1]);
+        assert_eq!(count().await, 8);
+        assert!(connection.execute_and_commit(&sql, ()).await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn first_rows() {
     let sql = "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 1000";
     for first in [1, 7, 1000, 5000] {

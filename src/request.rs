@@ -63,6 +63,8 @@ pub struct Execute<'a> {
     /// How the columns should arrive. The statement was executed already then.
     pub define: Option<&'a [ColumnInfo]>,
     pub prefetch: u32,
+    /// Whether the server commits when it worked.
+    pub commits: bool,
 }
 
 mod option {
@@ -71,6 +73,7 @@ mod option {
     pub const DEFINE: u32 = 0x10;
     pub const EXECUTE: u32 = 0x20;
     pub const FETCH: u32 = 0x40;
+    pub const COMMIT: u32 = 0x100;
     pub const PLSQL_BIND: u32 = 0x400;
     pub const NOT_PLSQL: u32 = 0x8000;
 }
@@ -101,6 +104,7 @@ impl Execute<'_> {
             (option::FETCH, self.is_query() && self.prefetch > 0),
             (option::BIND, !binds.is_empty()),
             (option::PLSQL_BIND, plsql && !binds.is_empty()),
+            (option::COMMIT, self.commits),
         ] {
             options |= if wanted { option } else { 0 };
         }
@@ -157,8 +161,7 @@ impl Execute<'_> {
         out.number(self.cursor);
         out.number(self.runs());
         out.number(if fetches { option::EXECUTE } else { 0 });
-        // Whether to commit, for which there is a call of its own.
-        out.number(0u32);
+        out.number(u32::from(self.commits));
         self.write_rows(out)
     }
 
